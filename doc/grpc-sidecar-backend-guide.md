@@ -1,74 +1,78 @@
-# The Durable Task gRPC Sidecar Protocol: A Backend Implementer's Guide
+# The Durable Task gRPC Sidecar Protocol: A Guide for Backend Implementers
 
-This guide covers two things:
+This guide has two parts:
 
-1. **Part I: Protocol reference.** How the `TaskHubSidecarService` gRPC protocol works, written for someone building a new backend (a "sidecar") that Durable Task SDK clients and workers can connect to.
-2. **Part II: Proposed architecture.** A design for a backend built on a document database that offers single-document atomic writes, optimistic concurrency, a change/event stream for CRUD operations, and large payloads stored as file-system references.
+1. **Part I: Protocol reference.** This part tells how the `TaskHubSidecarService` gRPC protocol operates. It is for engineers who make a new backend (a "sidecar"). Durable Task SDK clients and workers connect to this backend.
+2. **Part II: Proposed architecture.** This part gives a design for a backend on a document database. The database has these properties:
+   - Atomic writes for a single document.
+   - Optimistic concurrency.
+   - A change stream for create, update, and delete operations.
+   - Large payloads that the database keeps as references to files on a file system.
 
-The reference implementation used throughout is the in-process test host in this repository ([src/InProcessTestHost/Sidecar](../src/InProcessTestHost/Sidecar)). Where the test host simplifies or skips something a production backend must do, this guide says so.
+The reference implementation for this guide is the in-process test host in this repository ([src/InProcessTestHost/Sidecar](../src/InProcessTestHost/Sidecar)). The test host makes some functions simpler than a production backend must make them, or it does not do them. This guide tells you about each of these differences.
 
 **Sources**
 
-| Source | What it gives you |
+| Source | Content |
 | --- | --- |
-| [src/Grpc/orchestrator_service.proto](../src/Grpc/orchestrator_service.proto) | The wire contract (vendored from [microsoft/durabletask-protobuf](https://github.com/microsoft/durabletask-protobuf), see [versions.txt](../src/Grpc/versions.txt)) |
-| [src/Grpc/durable-task-scheduler/large_payload_purge.proto](../src/Grpc/durable-task-scheduler/large_payload_purge.proto) | Optional contract for purging externalized payloads |
-| [TaskHubGrpcServer.cs](../src/InProcessTestHost/Sidecar/Grpc/TaskHubGrpcServer.cs) | Server-side RPC handling in the test host |
-| [TaskOrchestrationDispatcher.cs](../src/InProcessTestHost/Sidecar/Dispatcher/TaskOrchestrationDispatcher.cs) | How orchestrator actions turn into history events and messages |
-| [InMemoryOrchestrationService.cs](../src/InProcessTestHost/Sidecar/InMemoryOrchestrationService.cs) | Instance store, message delivery, ready-to-run queue |
-| [GrpcDurableTaskWorker.Processor.cs](../src/Worker/Grpc/GrpcDurableTaskWorker.Processor.cs) | What the .NET worker expects from the server |
-| [GrpcDurableTaskClient.cs](../src/Client/Grpc/GrpcDurableTaskClient.cs) | How the .NET client maps gRPC status codes to exceptions |
-| [Dapr workflow protocol: Execution API](https://docs.dapr.io/contributing/protocol-reference/workflow-protocol/workflow-protocol-execution-api/) | An independent implementation's description of the same service |
-| [Task hubs (Microsoft Learn)](https://learn.microsoft.com/azure/durable-task/common/durable-task-hubs) | Task hubs, work items, episodes, and how existing storage providers lay out data |
+| [src/Grpc/orchestrator_service.proto](../src/Grpc/orchestrator_service.proto) | The wire contract. This file is a copy from [microsoft/durabletask-protobuf](https://github.com/microsoft/durabletask-protobuf). Refer to [versions.txt](../src/Grpc/versions.txt). |
+| [src/Grpc/durable-task-scheduler/large_payload_purge.proto](../src/Grpc/durable-task-scheduler/large_payload_purge.proto) | An optional contract to purge externalized payloads |
+| [TaskHubGrpcServer.cs](../src/InProcessTestHost/Sidecar/Grpc/TaskHubGrpcServer.cs) | The server-side RPC procedures in the test host |
+| [TaskOrchestrationDispatcher.cs](../src/InProcessTestHost/Sidecar/Dispatcher/TaskOrchestrationDispatcher.cs) | How the backend changes orchestrator actions into history events and messages |
+| [InMemoryOrchestrationService.cs](../src/InProcessTestHost/Sidecar/InMemoryOrchestrationService.cs) | The instance store, the message delivery, and the queue of instances that are ready to run |
+| [GrpcDurableTaskWorker.Processor.cs](../src/Worker/Grpc/GrpcDurableTaskWorker.Processor.cs) | The data that the .NET worker must receive from the server |
+| [GrpcDurableTaskClient.cs](../src/Client/Grpc/GrpcDurableTaskClient.cs) | How the .NET client changes gRPC status codes into exceptions |
+| [Dapr workflow protocol: Execution API](https://docs.dapr.io/contributing/protocol-reference/workflow-protocol/workflow-protocol-execution-api/) | A description of the same service from an independent implementation |
+| [Task hubs (Microsoft Learn)](https://learn.microsoft.com/azure/durable-task/common/durable-task-hubs) | Task hubs, work items, episodes, and the data layout of the current storage providers |
 
 ---
 
 ## Contents
 
 - [Part I: Protocol reference](#part-i-protocol-reference)
-  - [1. The big picture](#1-the-big-picture)
+  - [1. Overview](#1-overview)
   - [2. Core concepts](#2-core-concepts)
   - [3. Wire conventions](#3-wire-conventions)
   - [4. The worker connection: `Hello` and `GetWorkItems`](#4-the-worker-connection-hello-and-getworkitems)
   - [5. Orchestration work items](#5-orchestration-work-items)
   - [6. Activity work items](#6-activity-work-items)
   - [7. Entity work items](#7-entity-work-items)
-  - [8. Abandoning work items](#8-abandoning-work-items)
+  - [8. Abandon work items](#8-abandon-work-items)
   - [9. Client (management) RPCs](#9-client-management-rpcs)
   - [10. History event catalog](#10-history-event-catalog)
   - [11. Runtime status state machine](#11-runtime-status-state-machine)
-  - [12. End-to-end walkthroughs](#12-end-to-end-walkthroughs)
-  - [13. Backend obligations checklist](#13-backend-obligations-checklist)
-  - [14. What the in-process test host does not do](#14-what-the-in-process-test-host-does-not-do)
+  - [12. End-to-end examples](#12-end-to-end-examples)
+  - [13. Backend requirements](#13-backend-requirements)
+  - [14. Limits of the in-process test host](#14-limits-of-the-in-process-test-host)
 - [Part II: Proposed architecture for a document-database backend](#part-ii-proposed-architecture-for-a-document-database-backend)
   - [15. Assumptions and design goals](#15-assumptions-and-design-goals)
   - [16. Component overview](#16-component-overview)
   - [17. Data model](#17-data-model)
   - [18. Write protocols](#18-write-protocols)
-  - [19. Using the change stream](#19-using-the-change-stream)
+  - [19. How to use the change stream](#19-how-to-use-the-change-stream)
   - [20. Leases and completion tokens](#20-leases-and-completion-tokens)
   - [21. Idempotency and deduplication](#21-idempotency-and-deduplication)
   - [22. Large payloads on the file system](#22-large-payloads-on-the-file-system)
   - [23. Queries, purge, and retention](#23-queries-purge-and-retention)
-  - [24. Scaling out](#24-scaling-out)
+  - [24. Scale-out](#24-scale-out)
   - [25. Failure scenarios](#25-failure-scenarios)
-  - [26. Suggested delivery plan and testing](#26-suggested-delivery-plan-and-testing)
+  - [26. Delivery plan and tests](#26-delivery-plan-and-tests)
 
 ---
 
 # Part I: Protocol reference
 
-## 1. The big picture
+## 1. Overview
 
 A Durable Task application has three roles:
 
-| Role | Runs | Talks to the backend via |
+| Role | Function | Connection to the backend |
 | --- | --- | --- |
-| **Client** | Application code that starts, queries, signals, and manages orchestrations | Unary RPCs (`StartInstance`, `GetInstance`, `RaiseEvent`, ...) |
-| **Worker** | User code: orchestrators, activities, and entities | One long-lived server stream (`GetWorkItems`) plus unary completion RPCs (`CompleteOrchestratorTask`, ...) |
-| **Backend (sidecar)** | Durable state, message routing, timers, scheduling | Implements `TaskHubSidecarService` |
+| **Client** | Application code. It starts, queries, signals, and manages orchestrations. | Unary RPCs (`StartInstance`, `GetInstance`, `RaiseEvent`, ...) |
+| **Worker** | User code: orchestrators, activities, and entities | One long-lived server stream (`GetWorkItems`) and unary completion RPCs (`CompleteOrchestratorTask`, ...) |
+| **Backend (sidecar)** | Durable state, message routing, timers, and scheduling | Implements `TaskHubSidecarService` |
 
-The name "sidecar" is historical. The backend can be a local process, a shared service, or a managed cloud service such as the Durable Task Scheduler. The protocol is the same in every case.
+The name "sidecar" comes from history. The backend can be a local process, a shared service, or a managed cloud service, for example the Durable Task Scheduler. The protocol is the same for all of these.
 
 ```mermaid
 flowchart LR
@@ -89,27 +93,27 @@ flowchart LR
     DISP <--> STORE
 ```
 
-The most important design fact: **the worker is stateless and does no storage.** It gets everything it needs in the work item (history plus new events), runs user code, and returns a list of *actions*. The backend:
+This is the most important design fact: **the worker has no state and does not store data.** The work item gives the worker all the data that it must have: the history and the new events. The worker runs the user code and returns a list of *actions*. The backend then does these steps:
 
-- turns those actions into history events and outgoing messages,
-- commits them atomically,
-- and decides what runs next.
+1. It changes the actions into history events and outgoing messages.
+2. It commits them atomically.
+3. It selects the work that runs next.
 
 ## 2. Core concepts
 
 | Concept | Meaning |
 | --- | --- |
-| **Task hub** | One logical namespace of instances, history, and pending work. One backend may host several. `CreateTaskHub`/`DeleteTaskHub` manage it. Apps that share a task hub compete for its work, so each app should have its own ([Microsoft Learn](https://learn.microsoft.com/azure/durable-task/common/durable-task-hubs)). |
-| **Instance** | One orchestration (or entity) identified by `instanceId`, a string chosen by the client or generated by the backend. |
-| **Execution** | One generation of an instance, identified by `executionId`. `ContinueAsNew`, restart, and rewind start a new execution under the same `instanceId`. |
-| **History** | The append-only list of `HistoryEvent`s for the current execution. The worker *replays* it to rebuild orchestrator state deterministically. |
-| **Message** | An event addressed to an instance that it has not processed yet: `ExecutionStarted`, `TaskCompleted`, `TimerFired`, `EventRaised`, and so on. Messages become history once an episode processes them. |
-| **Episode** | One run of an orchestrator over its history plus a batch of new messages. It ends when the orchestrator awaits something it doesn't have yet. One episode is one orchestration work item. |
-| **Work item** | A unit of work pushed to a worker: an orchestration episode, one activity invocation, or a batch of entity operations. |
-| **Completion token** | An opaque string the backend attaches to each work item. The worker echoes it when it completes or abandons the item. It identifies *this specific delivery*. |
-| **Action** | What an orchestrator wants done (`ScheduleTask`, `CreateTimer`, `CompleteOrchestration`, ...), returned in `OrchestratorResponse.actions`. |
+| **Task hub** | A logical namespace for instances, history, and pending work. One backend can have more than one task hub. Use `CreateTaskHub` and `DeleteTaskHub` to manage a task hub. Apps that share a task hub compete for its work. For this reason, give each app its own task hub ([Microsoft Learn](https://learn.microsoft.com/azure/durable-task/common/durable-task-hubs)). |
+| **Instance** | One orchestration (or entity). The `instanceId` string identifies it. The client selects this string, or the backend generates it. |
+| **Execution** | One generation of an instance. The `executionId` identifies it. `ContinueAsNew`, restart, and rewind start a new execution with the same `instanceId`. |
+| **History** | The list of `HistoryEvent` items for the current execution. The backend only adds events to the end of this list. The worker *replays* the history to build the orchestrator state again in a deterministic sequence. |
+| **Message** | An event for an instance that the instance did not process yet. Examples: `ExecutionStarted`, `TaskCompleted`, `TimerFired`, and `EventRaised`. After an episode processes a message, the message becomes part of the history. |
+| **Episode** | One run of an orchestrator on its history and a batch of new messages. The episode stops when the orchestrator waits for data that it does not have yet. One episode is one orchestration work item. |
+| **Work item** | A unit of work that the backend sends to a worker. A work item is one of these: an orchestration episode, one activity invocation, or a batch of entity operations. |
+| **Completion token** | An opaque string that the backend attaches to each work item. The worker sends this token back when it completes or abandons the work item. The token identifies *this specific delivery*. |
+| **Action** | An operation that an orchestrator requests (`ScheduleTask`, `CreateTimer`, `CompleteOrchestration`, ...). The worker returns the actions in `OrchestratorResponse.actions`. |
 
-Messages, history, and episodes relate like this:
+This diagram shows the relation between messages, history, and episodes:
 
 ```mermaid
 flowchart LR
@@ -125,89 +129,91 @@ flowchart LR
 
 ### 3.1 Nullable strings
 
-All payloads (inputs, outputs, custom status, event data) are `google.protobuf.StringValue`, not `string`. **"Not set" (null) and "empty string" are different values.** A null input and an input of `""` must survive a round trip as different values. Store nullable fields in a way that keeps that difference.
+All payloads (inputs, outputs, custom status, and event data) have the type `google.protobuf.StringValue`, not `string`. **"Not set" (null) and "empty string" are different values.** A null input and an input of `""` must stay different after a round trip. Store nullable fields in a format that keeps this difference.
 
-Payloads are opaque text, normally JSON produced by the SDK's data converter. **The backend never parses them.** With large-payload externalization enabled, a payload may instead be a token such as `blob:v2:https://...` (see [§22](#22-large-payloads-on-the-file-system)). That is opaque to the backend too.
+Payloads are opaque text. Usually, the data converter of the SDK makes this text as JSON. **The backend does not parse payloads.** If large-payload externalization is on, a payload can be a token, for example `blob:v2:https://...` (refer to [§22](#22-large-payloads-on-the-file-system)). This token is also opaque to the backend.
 
 ### 3.2 Timestamps
 
-`google.protobuf.Timestamp` values are UTC. Set `HistoryEvent.timestamp` when the backend creates the event. Workers use history timestamps as the orchestrator's deterministic "current time" (`context.CurrentUtcDateTime` comes from `OrchestratorStarted.timestamp`), so **never rewrite a timestamp once the event is committed.**
+`google.protobuf.Timestamp` values are in UTC. Set `HistoryEvent.timestamp` when the backend creates the event. Workers use history timestamps as the deterministic "current time" of the orchestrator. For example, `context.CurrentUtcDateTime` comes from `OrchestratorStarted.timestamp`. For this reason, **do not change a timestamp after the backend commits the event.**
 
 ### 3.3 Identifiers
 
-- **Instance IDs.** The test host compares them case-insensitively (`StringComparer.OrdinalIgnoreCase`). Pick one rule and apply it everywhere: storage keys, message routing, queries. Case-sensitive (ordinal) comparison is the simpler and safer choice for a new backend.
-- **Entity instance IDs** have the form `@{name}@{key}`, for example `@counter@user-42`. Entity names are lower-cased by the SDK and can't contain `@` ([EntityInstanceId.cs](../src/Abstractions/Entities/EntityInstanceId.cs)).
-- **Execution IDs** are generated by the backend. The test host uses `Guid.NewGuid().ToString("N")`.
-- **Event IDs** (`HistoryEvent.eventId`). For events created from an action, the event ID is the action's `id` (the orchestrator's sequence number). Activity, timer, and sub-orchestration responses point back to that ID through `taskScheduledId` / `timerId`. Events that don't come from an action use `-1`.
-- **Completion tokens** are opaque, case-sensitive strings created by the backend. See [§20](#20-leases-and-completion-tokens).
+- **Instance IDs.** The test host compares instance IDs without case sensitivity (`StringComparer.OrdinalIgnoreCase`). Select one rule and use it in all locations: storage keys, message routing, and queries. For a new backend, case-sensitive (ordinal) comparison is simpler and safer.
+- **Entity instance IDs** have the format `@{name}@{key}`, for example `@counter@user-42`. The SDK changes entity names to lowercase. Entity names cannot contain `@` ([EntityInstanceId.cs](../src/Abstractions/Entities/EntityInstanceId.cs)).
+- **Execution IDs.** The backend generates execution IDs. The test host uses `Guid.NewGuid().ToString("N")`.
+- **Event IDs** (`HistoryEvent.eventId`). For an event that comes from an action, the event ID is the `id` of the action (the sequence number of the orchestrator). Activity, timer, and sub-orchestration responses refer to that ID through `taskScheduledId` or `timerId`. Events that do not come from an action use `-1`.
+- **Completion tokens.** The backend creates completion tokens. They are opaque, case-sensitive strings. Refer to [§20](#20-leases-and-completion-tokens).
 
 ### 3.4 Status codes
 
-The .NET client maps gRPC status codes to exceptions, so getting them right is part of the contract:
+The .NET client changes gRPC status codes into exceptions. Thus, the correct status codes are part of the contract:
 
-| Situation | Status code | Client-side result |
+| Condition | Status code | Result on the client |
 | --- | --- | --- |
-| `StartInstance` on an ID whose current status the reuse policy doesn't allow replacing | `ALREADY_EXISTS` | `OrchestrationAlreadyExistsException` |
-| Invalid request arguments | `INVALID_ARGUMENT` | `ArgumentException` (on `StartInstance`) |
-| Instance not found (`RestartInstance`, `RewindInstance`, `StreamInstanceHistory`) | `NOT_FOUND` | `ArgumentException` |
-| Operation not valid in the current state (rewinding a non-failed instance, purging a running instance, restarting a non-terminal one) | `FAILED_PRECONDITION` | `InvalidOperationException` |
-| Feature not implemented by this backend | `UNIMPLEMENTED` | `NotImplementedException` (rewind, purge, large-payload purge) |
-| Client cancelled or deadline elapsed | `CANCELLED` / `DEADLINE_EXCEEDED` | `OperationCanceledException` |
-| Unknown completion token | `NOT_FOUND` | Worker logs it and gives up on that completion |
-| Transient backend failure | `UNAVAILABLE`, `INTERNAL`, `UNKNOWN`, `DEADLINE_EXCEEDED` | **Worker retries the completion call** with backoff ([Processor.ExecuteWithRetryAsync](../src/Worker/Grpc/GrpcDurableTaskWorker.Processor.cs)) |
+| `StartInstance` on an existing ID, and the reuse policy does not let the backend replace the instance in its current status | `ALREADY_EXISTS` | `OrchestrationAlreadyExistsException` |
+| The request arguments are not valid | `INVALID_ARGUMENT` | `ArgumentException` (on `StartInstance`) |
+| The instance does not exist (`RestartInstance`, `RewindInstance`, `StreamInstanceHistory`) | `NOT_FOUND` | `ArgumentException` |
+| The operation is not valid in the current state. Examples: rewind of an instance that did not fail, purge of a running instance, restart of an instance that is not terminal. | `FAILED_PRECONDITION` | `InvalidOperationException` |
+| The backend does not implement the feature | `UNIMPLEMENTED` | `NotImplementedException` (rewind, purge, large-payload purge) |
+| The client cancelled the call, or the deadline expired | `CANCELLED` / `DEADLINE_EXCEEDED` | `OperationCanceledException` |
+| The completion token is unknown | `NOT_FOUND` | The worker logs the error and stops the completion attempt |
+| Temporary backend failure | `UNAVAILABLE`, `INTERNAL`, `UNKNOWN`, `DEADLINE_EXCEEDED` | **The worker tries the completion call again** with backoff ([Processor.ExecuteWithRetryAsync](../src/Worker/Grpc/GrpcDurableTaskWorker.Processor.cs)) |
 
-Because the worker retries completion calls on transient errors, **every completion RPC must be idempotent with respect to its completion token** (see [§21](#21-idempotency-and-deduplication)).
+The worker tries completion calls again after temporary errors. Thus, **each completion RPC must be idempotent for its completion token** (refer to [§21](#21-idempotency-and-deduplication)).
 
 ## 4. The worker connection: `Hello` and `GetWorkItems`
 
 ### 4.1 `Hello(Empty) → Empty`
 
-A liveness handshake. The .NET worker calls it with a deadline before each `GetWorkItems` attempt. A `DEADLINE_EXCEEDED` here is treated as a poisoned channel, and after repeated failures the worker recreates the channel. Return immediately. Optionally check authentication and that the task hub exists.
+`Hello` is a liveness handshake. The .NET worker calls it with a deadline before each `GetWorkItems` attempt. If this call returns `DEADLINE_EXCEEDED`, the worker identifies the channel as bad. After more failures, the worker creates the channel again.
+
+Return a response immediately. You can also do a check of the authentication and of the task hub.
 
 ### 4.2 `GetWorkItems(GetWorkItemsRequest) → stream WorkItem`
 
-This is the worker's single long-lived connection. The backend **pushes** work items down the stream. Completions come back as separate unary calls, not on this stream.
+This is the single long-lived connection of the worker. The backend **pushes** work items into the stream. The worker sends completions back as separate unary calls, not in this stream.
 
 **Request fields**
 
 | Field | Meaning for the backend |
 | --- | --- |
-| `maxConcurrentOrchestrationWorkItems` | Maximum orchestration work items outstanding (sent but not yet completed or abandoned) on this connection. **Respect it.** It is the worker's backpressure signal. |
-| `maxConcurrentActivityWorkItems` | Same, for activities. |
-| `maxConcurrentEntityWorkItems` | Same, for entity batches. |
-| `capabilities` | Feature flags announced by the worker (below). |
-| `workItemFilters` | Optional. Send only orchestrations, activities, and entities whose name (and version, if listed) match. An empty or absent filter means "everything". |
+| `maxConcurrentOrchestrationWorkItems` | The maximum number of outstanding orchestration work items on this connection. An outstanding work item is a work item that the backend sent and the worker did not complete or abandon yet. **Do not go above this limit.** It is the backpressure signal of the worker. |
+| `maxConcurrentActivityWorkItems` | The same limit, for activities. |
+| `maxConcurrentEntityWorkItems` | The same limit, for entity batches. |
+| `capabilities` | The feature flags of the worker (refer to the subsequent table). |
+| `workItemFilters` | Optional. Send only the orchestrations, activities, and entities whose name (and version, if the filter has a version) agrees with the filter. An empty filter, or no filter, means "all work items". |
 
 **Capabilities**
 
-| Capability | If present, the backend may... |
+| Capability | If the worker sends this capability, the backend can... |
 | --- | --- |
-| `WORKER_CAPABILITY_HISTORY_STREAMING` | Leave `pastEvents` empty, set `requiresHistoryStreaming = true` on an `OrchestratorRequest`, and let the worker fetch history through `StreamInstanceHistory`. The .NET worker always announces this capability ([GrpcDurableTaskWorkerOptions.cs](../src/Worker/Grpc/GrpcDurableTaskWorkerOptions.cs)). |
-| `WORKER_CAPABILITY_SCHEDULED_TASKS` | Send schedule-triggered orchestration work items. |
-| `WORKER_CAPABILITY_LARGE_PAYLOADS` | Send payload *reference tokens* instead of inline data. The worker resolves them through its configured `PayloadStore`. Without this capability, every payload must be inline. |
+| `WORKER_CAPABILITY_HISTORY_STREAMING` | Send an `OrchestratorRequest` with an empty `pastEvents` and with `requiresHistoryStreaming = true`. The worker then gets the history through `StreamInstanceHistory`. The .NET worker always sends this capability ([GrpcDurableTaskWorkerOptions.cs](../src/Worker/Grpc/GrpcDurableTaskWorkerOptions.cs)). |
+| `WORKER_CAPABILITY_SCHEDULED_TASKS` | Send orchestration work items that a schedule starts. |
+| `WORKER_CAPABILITY_LARGE_PAYLOADS` | Send payload *reference tokens* instead of inline data. The worker resolves these tokens through its `PayloadStore`. If the worker does not send this capability, all payloads must be inline. |
 
 **Response stream**
 
 `WorkItem` is a `oneof`:
 
-| Case | When |
+| Case | Use |
 | --- | --- |
 | `orchestratorRequest` | One orchestration episode ([§5](#5-orchestration-work-items)) |
 | `activityRequest` | One activity invocation ([§6](#6-activity-work-items)) |
-| `entityRequestV2` | A batch of entity operations, the newer model ([§7](#7-entity-work-items)) |
-| `entityRequest` | A batch of entity operations, the older model ([§7](#7-entity-work-items)) |
-| `healthPing` | Heartbeat. Carries no work. |
+| `entityRequestV2` | A batch of entity operations, in the newer model ([§7](#7-entity-work-items)) |
+| `entityRequest` | A batch of entity operations, in the older model ([§7](#7-entity-work-items)) |
+| `healthPing` | Heartbeat. It has no work. |
 
-Each work item except `healthPing` carries `completionToken` (field 10).
+All work items, except `healthPing`, have a `completionToken` (field 10).
 
 **Stream lifecycle rules**
 
-- **Send `healthPing` periodically** (for example every 30 seconds) when there is no other traffic. The .NET worker treats a stream that is silent for longer than its `SilentDisconnectTimeout` as dead and reconnects.
-- **Multiple workers can connect at once,** and each opens its own stream. A production backend must spread work across all connected streams. The test host allows only one stream and rejects others with `RESOURCE_EXHAUSTED`. Don't copy that.
-- **Writes to one gRPC stream must be serialized.** The test host uses a `SemaphoreSlim` for this.
-- **When a stream ends** (the client cancels, or the transport breaks), the work items outstanding on it are in limbo: the worker may still complete them on another connection. Don't immediately hand them to another worker. Let the lease expire (see [§20](#20-leases-and-completion-tokens)), or keep accepting completions for tokens that are still valid.
-- **For a graceful shutdown or drain,** end the stream with status `OK`. The worker reconnects with backoff.
-- **Delivery is at least once.** The same logical work may be delivered more than once, under different completion tokens, after lease expiry or abandonment.
+- **Send a `healthPing` at intervals** when there is no other traffic, for example each 30 seconds. If a stream has no traffic for more time than its `SilentDisconnectTimeout`, the .NET worker closes the stream and connects again.
+- **More than one worker can connect at the same time.** Each worker opens its own stream. A production backend must divide the work across all connected streams. The test host lets only one stream connect and rejects the other streams with `RESOURCE_EXHAUSTED`. Do not copy this behavior.
+- **Serialize the writes to a gRPC stream.** The test host uses a `SemaphoreSlim` for this.
+- **When a stream stops** (the client cancels it, or the transport breaks), the outstanding work items of that stream are in an unknown state. The worker can still complete them through a different connection. Do not immediately give them to a different worker. Let the lease expire (refer to [§20](#20-leases-and-completion-tokens)), or continue to accept completions for tokens that are still valid.
+- **For a graceful shutdown or drain,** close the stream with the status `OK`. The worker connects again with backoff.
+- **Delivery is at least once.** After a lease expires or a worker abandons a work item, the backend can send the same logical work again with a different completion token.
 
 ## 5. Orchestration work items
 
@@ -215,67 +221,74 @@ Each work item except `healthPing` carries `completionToken` (field 10).
 
 | Field | Meaning |
 | --- | --- |
-| `instanceId`, `executionId` | The instance and execution this episode belongs to. |
-| `pastEvents` | Committed history of the current execution, oldest first. Empty if the backend uses history streaming. |
-| `newEvents` | Events for this episode, in this order: `OrchestratorStarted` first (timestamp = this episode's "now"), then the dequeued messages. On the first episode, `ExecutionStarted` comes right after `OrchestratorStarted`. |
-| `requiresHistoryStreaming` | `true` means "`pastEvents` is not included. Call `StreamInstanceHistory` with `forWorkItemProcessing = true`." |
-| `entityParameters.entityMessageReorderWindow` | Used with entities. Optional. |
-| `orchestrationTraceContext` | Span ID and start time of the orchestration's tracing span, returned from earlier episodes. Echo the latest value back. |
-| `properties` | Free-form metadata. Optional. |
+| `instanceId`, `executionId` | The instance and the execution of this episode. |
+| `pastEvents` | The committed history of the current execution, with the oldest event first. This list is empty if the backend uses history streaming. |
+| `newEvents` | The events for this episode, in this sequence: first `OrchestratorStarted` (its timestamp is the "now" of this episode), then the dequeued messages. In the first episode, `ExecutionStarted` comes immediately after `OrchestratorStarted`. |
+| `requiresHistoryStreaming` | `true` means: "`pastEvents` is not in the request. Call `StreamInstanceHistory` with `forWorkItemProcessing = true`." |
+| `entityParameters.entityMessageReorderWindow` | Optional. For entities. |
+| `orchestrationTraceContext` | The span ID and the start time of the tracing span of the orchestration. Earlier episodes return this value. Send the latest value back. |
+| `properties` | Optional. Free-form metadata. |
 
-**Building `newEvents`** ([TaskOrchestrationDispatcher.ExecuteWorkItemAsync](../src/InProcessTestHost/Sidecar/Dispatcher/TaskOrchestrationDispatcher.cs)):
+**How to build `newEvents`** ([TaskOrchestrationDispatcher.ExecuteWorkItemAsync](../src/InProcessTestHost/Sidecar/Dispatcher/TaskOrchestrationDispatcher.cs)):
 
-1. Add a fresh `OrchestratorStarted` event (event ID `-1`, timestamp = now).
-2. Append the dequeued inbox messages. Within a batch, put `ExecutionStarted` first, then messages that carry an execution ID, then the rest (`FilterAndSortMessages`).
-3. Drop messages that belong to an older execution (stale activity results after `ContinueAsNew`). Drop messages for a completed instance, except a new `ExecutionStarted` (restart).
-4. Don't create an episode for a message whose delivery time is in the future. That covers timers and scheduled starts.
+1. Add a new `OrchestratorStarted` event (event ID `-1`, timestamp = now).
+2. Add the dequeued inbox messages after it. In a batch, put `ExecutionStarted` first. Then put the messages that have an execution ID. Then put the other messages (`FilterAndSortMessages`).
+3. Remove the messages for an older execution, for example old activity results after `ContinueAsNew`. Remove the messages for a completed instance. Do not remove a new `ExecutionStarted` message, because it restarts the instance.
+4. Do not create an episode for a message with a delivery time in the future. This rule applies to timers and to scheduled starts.
 
-**History streaming** ([TaskHubGrpcServer.ExecuteOrchestrator](../src/InProcessTestHost/Sidecar/Grpc/TaskHubGrpcServer.cs)): the test host streams once the serialized `pastEvents` exceed 1 MiB. With `forWorkItemProcessing = true`, the stream must return **exactly the snapshot the episode was dispatched with**, not a newer committed state. Key that snapshot by instance ID plus completion token, or by execution plus history length.
+**History streaming** ([TaskHubGrpcServer.ExecuteOrchestrator](../src/InProcessTestHost/Sidecar/Grpc/TaskHubGrpcServer.cs)): The test host uses streaming when the serialized `pastEvents` are larger than 1 MiB. If `forWorkItemProcessing = true`, the stream must return **exactly the snapshot that the backend sent with the episode**. It must not return a newer committed state. Use the instance ID and the completion token as the key of this snapshot. You can also use the execution and the history length as the key.
 
-### 5.2 `OrchestratorResponse` (worker → backend, via `CompleteOrchestratorTask`)
+### 5.2 `OrchestratorResponse` (worker → backend, through `CompleteOrchestratorTask`)
 
 | Field | Meaning |
 | --- | --- |
-| `instanceId`, `completionToken` | Must match the work item that was delivered. Reject a mismatch with `INVALID_ARGUMENT` and an unknown token with `NOT_FOUND`. |
-| `actions` | Ordered list of `OrchestratorAction`s ([§5.3](#53-actions-and-their-effects)). |
-| `customStatus` | New custom status. Null means "none". Store it on the instance. |
-| `numEventsProcessed` | If set, the worker processed only the first *N* of `newEvents`. Keep the rest in the inbox for the next episode. If unset, treat every new event as processed. |
-| `orchestrationTraceContext` | Persist it and send it back on later episodes. |
-| `requiresHistory` | The worker needed history but didn't get it. Re-dispatch the episode with history included. |
-| `isPartial`, `chunkIndex` | **Deprecated chunking.** The test host rejects them with `INVALID_ARGUMENT` and fails the orchestration. A new backend should do the same, or reassemble chunks before committing if it must support older SDKs. Note that the current .NET worker still chunks responses larger than `CompleteOrchestrationWorkItemChunkSizeInBytes` unless large-payload externalization is on. |
+| `instanceId`, `completionToken` | These values must agree with the delivered work item. If they do not agree, return `INVALID_ARGUMENT`. If the token is unknown, return `NOT_FOUND`. |
+| `actions` | The list of `OrchestratorAction` items, in sequence ([§5.3](#53-actions-and-their-effects)). |
+| `customStatus` | The new custom status. Null means "no custom status". Store it on the instance. |
+| `numEventsProcessed` | If this field has a value *N*, the worker processed only the first *N* events of `newEvents`. Keep the other events in the inbox for the next episode. If this field has no value, the worker processed all new events. |
+| `orchestrationTraceContext` | Store this value. Send it back in the subsequent episodes. |
+| `requiresHistory` | The worker did not receive the history that it must have. Send the episode again with the history. |
+| `isPartial`, `chunkIndex` | **Deprecated chunking.** The test host rejects these fields with `INVALID_ARGUMENT` and fails the orchestration. We recommend the same behavior for a new backend. If the backend must support older SDKs, it can assemble the chunks before the commit. Note: the current .NET worker still divides responses that are larger than `CompleteOrchestrationWorkItemChunkSizeInBytes` into chunks, unless large-payload externalization is on. |
 
 ### 5.3 Actions and their effects
 
-For each action, in order, the backend appends events to the history (**H**) and/or produces outgoing messages (**M**). This is the core of the backend.
+For each action, in sequence, the backend adds events to the history, makes outgoing messages, or does both. This is the most important function of the backend.
 
-| Action | Appended to history | Messages produced |
+| Action | Events added to the history | Messages that the backend makes |
 | --- | --- | --- |
-| `scheduleTask` | `TaskScheduled` (eventId = action.id; name, version, input, tags, trace context) | Activity task → activity queue. Its result comes back as `TaskCompleted` / `TaskFailed` with `taskScheduledId` = action.id. |
-| `createTimer` | `TimerCreated` (eventId = action.id, `fireAt`) | Delayed message `TimerFired { timerId = action.id, fireAt }` to **this instance**, delivered no earlier than `fireAt`. |
-| `createSubOrchestration` | `SubOrchestrationInstanceCreated` (eventId = action.id, child instanceId, name, version, input) | `ExecutionStarted` → child instance, with `parentInstance = { taskScheduledId = action.id, name, version, orchestrationInstance = parent }` and a fresh execution ID. When the child finishes, it sends `SubOrchestrationInstanceCompleted` / `Failed` to the parent with that `taskScheduledId`. |
+| `scheduleTask` | `TaskScheduled` (eventId = action.id; name, version, input, tags, trace context) | Activity task → activity queue. The result comes back as `TaskCompleted` or `TaskFailed` with `taskScheduledId` = action.id. |
+| `createTimer` | `TimerCreated` (eventId = action.id, `fireAt`) | Delayed message `TimerFired { timerId = action.id, fireAt }` to **this instance**. The backend delivers it at `fireAt` or later. |
+| `createSubOrchestration` | `SubOrchestrationInstanceCreated` (eventId = action.id, child instanceId, name, version, input) | `ExecutionStarted` → child instance, with `parentInstance = { taskScheduledId = action.id, name, version, orchestrationInstance = parent }` and a new execution ID. When the child completes, it sends `SubOrchestrationInstanceCompleted` or `SubOrchestrationInstanceFailed` to the parent with that `taskScheduledId`. |
 | `sendEvent` | `EventSent` (eventId = action.id, target instanceId, name, input) | `EventRaised { name, input }` → target instance. |
-| `sendEntityMessage` | The matching entity event, as written in history | Entity message → target entity (see [§7](#7-entity-work-items)). |
-| `terminateOrchestration` | (nothing; optionally record it) | `ExecutionTerminated { input = reason, recurse }` → target instance. |
-| `completeOrchestration` (status `COMPLETED` / `FAILED` / `TERMINATED`) | `ExecutionCompleted { orchestrationStatus, result, failureDetails }` | If the instance has a parent: `SubOrchestrationInstanceCompleted { result }` (on `COMPLETED`) or `SubOrchestrationInstanceFailed { failureDetails }` (otherwise) → parent, with `taskScheduledId = parentInstance.taskScheduledId`. Wake anyone waiting on completion. |
-| `completeOrchestration` (status `CONTINUED_AS_NEW`) | **Start a new execution:** throw away the old history, generate a new execution ID, and write `OrchestratorStarted`, then `ExecutionStarted { input = result, name, version = newVersion ?? old version, tags, parentInstance kept }`, then each `carryoverEvents` entry (typically unprocessed `EventRaised`s). | Throw away all messages produced *earlier in the same response* (activities, timers, sends to other instances). Then **immediately run another episode** on the new execution. The test host loops in-process. A backend can also commit and requeue. |
-| `rewindOrchestration` | **Replace** the whole history with `newHistory` (see [§12.6](#126-rewind)) | Re-dispatch the instance so it resumes. |
+| `sendEntityMessage` | The applicable entity event, as the action gives it | Entity message → target entity (refer to [§7](#7-entity-work-items)). |
+| `terminateOrchestration` | No event. You can record the action if necessary. | `ExecutionTerminated { input = reason, recurse }` → target instance. |
+| `completeOrchestration` (status `COMPLETED` / `FAILED` / `TERMINATED`) | `ExecutionCompleted { orchestrationStatus, result, failureDetails }` | If the instance has a parent: `SubOrchestrationInstanceCompleted { result }` (for `COMPLETED`) or `SubOrchestrationInstanceFailed { failureDetails }` (for the other statuses) → parent, with `taskScheduledId = parentInstance.taskScheduledId`. Tell all waiters that the instance is complete. |
+| `completeOrchestration` (status `CONTINUED_AS_NEW`) | **Start a new execution.** Discard the old history. Generate a new execution ID. Write `OrchestratorStarted`. Then write `ExecutionStarted { input = result, name, version = newVersion ?? old version, tags, parentInstance kept }`. Then write each `carryoverEvents` entry (usually unprocessed `EventRaised` events). | Discard all messages from *earlier actions in the same response* (activities, timers, and messages to other instances). Then **immediately run a new episode** on the new execution. The test host does this in a loop in the process. A backend can also commit and put the instance in the queue again. |
+| `rewindOrchestration` | **Replace** all of the history with `newHistory` (refer to [§12.6](#126-rewind)) | Send the instance again, so that it continues. |
 
-Then:
+Then do these steps:
 
-- Append `OrchestratorCompleted` (event ID `-1`) at the end of the episode's events.
-- Update the instance record: runtime status, custom status, `lastUpdatedTimestamp`, plus output, failure details, and `completedTimestamp` if terminal.
-- **Commit all of it atomically:** history append, instance record, consumption of the inbox messages, and creation of the outgoing messages. If the commit fails, none of it may become visible. [§18.4](#184-completing-an-orchestration-episode) shows how to get this guarantee without multi-document transactions.
+1. Add `OrchestratorCompleted` (event ID `-1`) at the end of the events of the episode.
+2. Update the instance record: the runtime status, the custom status, and `lastUpdatedTimestamp`. If the status is terminal, also update the output, the failure details, and `completedTimestamp`.
+3. **Commit all of these changes atomically:** the history append, the instance record, the consumed inbox messages, and the new outgoing messages. If the commit fails, none of these changes can become visible. [§18.4](#184-complete-an-orchestration-episode) shows how to get this result without multi-document transactions.
 
-Validate as you go. Reject (fail the orchestration, or return `INVALID_ARGUMENT`) a `scheduleTask` with an empty name, a `sendEvent` without a target, or a `createSubOrchestration` without an instance ID.
+Validate the actions while you apply them. Reject these actions (fail the orchestration, or return `INVALID_ARGUMENT`):
 
-**A response may contain no actions.** That is the normal case when an orchestrator is still waiting. Commit the consumed events and the custom status anyway.
+- A `scheduleTask` with an empty name.
+- A `sendEvent` without a target.
+- A `createSubOrchestration` without an instance ID.
+
+**A response can have no actions.** This is usual when an orchestrator still waits for an event. In this case, commit the consumed events and the custom status.
 
 ### 5.4 Terminal statuses through actions
 
-The backend never runs user code, so even termination goes through the worker:
+The backend does not run user code. Thus, termination also goes through the worker:
 
-- **Terminate:** the backend delivers `ExecutionTerminated` as a new event. The worker answers with `completeOrchestration(status = TERMINATED)`. A backend may also short-circuit (mark the instance terminated directly, without running an episode), which helps when no worker is available for that orchestrator. `SkipGracefulOrchestrationTerminations` exists for exactly this case.
-- **Failure:** when user code throws, or the orchestrator isn't registered (`OrchestratorTaskNotFound`), or there's a version mismatch with `VersionFailureStrategy.Fail`, the worker returns `completeOrchestration(status = FAILED, failureDetails)`.
+- **Terminate:** The backend delivers `ExecutionTerminated` as a new event. The worker replies with `completeOrchestration(status = TERMINATED)`. A backend can also set the instance to terminated directly, without an episode. This is useful when no worker is available for that orchestrator. `SkipGracefulOrchestrationTerminations` is for this case.
+- **Failure:** The worker returns `completeOrchestration(status = FAILED, failureDetails)` in these conditions:
+  - The user code throws an exception.
+  - The orchestrator is not registered (`OrchestratorTaskNotFound`).
+  - The version does not agree, and the strategy is `VersionFailureStrategy.Fail`.
 
 ## 6. Activity work items
 
@@ -283,36 +296,36 @@ The backend never runs user code, so even termination goes through the worker:
 
 | Field | Source |
 | --- | --- |
-| `name`, `version`, `input`, `tags`, `parentTraceContext` | From the `TaskScheduled` event |
-| `taskId` | `TaskScheduled.eventId` (the orchestrator's action ID) |
-| `orchestrationInstance` | `{ instanceId, executionId }` of the scheduling orchestration |
+| `name`, `version`, `input`, `tags`, `parentTraceContext` | The `TaskScheduled` event |
+| `taskId` | `TaskScheduled.eventId` (the action ID of the orchestrator) |
+| `orchestrationInstance` | `{ instanceId, executionId }` of the orchestration that scheduled the activity |
 
-### 6.2 `ActivityResponse` (worker → backend, via `CompleteActivityTask`)
+### 6.2 `ActivityResponse` (worker → backend, through `CompleteActivityTask`)
 
 | Field | Meaning |
 | --- | --- |
-| `instanceId`, `taskId`, `completionToken` | Must match the delivery. The test host checks all three. |
-| `result` | Set on success |
-| `failureDetails` | Set on failure. If present, the outcome is a failure even when `result` is set. |
+| `instanceId`, `taskId`, `completionToken` | These values must agree with the delivery. The test host does a check of all three fields. |
+| `result` | Has a value if the activity is successful. |
+| `failureDetails` | Has a value if the activity failed. If this field has a value, the result is a failure, also when `result` has a value. |
 
-Effect: delete the activity task, and send one message to the orchestration (`instanceId` **and** `executionId` from the request):
+Result: delete the activity task. Then send one message to the orchestration. Use the `instanceId` **and** the `executionId` from the request:
 
 - `TaskCompleted { taskScheduledId = taskId, result }`, or
 - `TaskFailed { taskScheduledId = taskId, failureDetails }`.
 
-Retry policies are applied **inside the orchestrator** (the SDK schedules a retry timer and a new `TaskScheduled`). The backend doesn't retry failed activities itself. It only re-delivers activities that were **abandoned or whose lease expired**.
+The orchestrator applies the retry policies. (The SDK schedules a retry timer and a new `TaskScheduled`.) The backend does not try failed activities again. The backend delivers an activity again only if the worker **abandoned** it or **its lease expired**.
 
 ## 7. Entity work items
 
-Entities are durable actors: each has a name, a key, a serialized state, and processes operations one at a time. There are two wire models, and **the worker must be configured to match the backend**.
+Entities are durable actors. Each entity has a name, a key, and a serialized state. An entity processes operations one at a time. There are two wire models. **The configuration of the worker must agree with the backend.**
 
 | | V1 (`entityRequest` / `EntityBatchRequest`) | V2 (`entityRequestV2` / `EntityRequest`) |
 | --- | --- | --- |
-| Used by | DT Core-style backends | The Durable Task Scheduler. Recommended for a new backend. |
-| Operations delivered as | `OperationRequest` list | `HistoryEvent` list (`entityOperationSignaled` / `entityOperationCalled`) |
-| How orchestrations talk to entities | `sendEvent` actions to `@name@key` instances, with JSON-encoded event names and data (legacy DT Core encoding) | Explicit `sendEntityMessage` actions and entity history events |
-| Who manages locks and critical sections | Entity code inside the SDK | **The backend** |
-| Worker setting (.NET) | default | `GrpcDurableTaskWorkerOptions.ConfigureForAzureManaged()` sets `ConvertOrchestrationEntityEvents` and `InsertEntityUnlocksOnCompletion` ([InternalOptionsExtensions.cs](../src/Worker/Grpc/Internal/InternalOptionsExtensions.cs)) |
+| Users | DT Core-style backends | The Durable Task Scheduler. We recommend V2 for a new backend. |
+| Format of the operations | `OperationRequest` list | `HistoryEvent` list (`entityOperationSignaled` / `entityOperationCalled`) |
+| Communication between orchestrations and entities | `sendEvent` actions to `@name@key` instances. The event names and data have a JSON encoding (the legacy DT Core encoding). | Explicit `sendEntityMessage` actions and entity history events |
+| Management of locks and critical sections | Entity code in the SDK | **The backend** |
+| Worker setting (.NET) | Default | `GrpcDurableTaskWorkerOptions.ConfigureForAzureManaged()` sets `ConvertOrchestrationEntityEvents` and `InsertEntityUnlocksOnCompletion` ([InternalOptionsExtensions.cs](../src/Worker/Grpc/Internal/InternalOptionsExtensions.cs)) |
 
 ### 7.1 V2 entity flow (recommended)
 
@@ -320,19 +333,19 @@ Entities are durable actors: each has a name, a key, a serialized state, and pro
 
 | Message | Meaning | Backend responsibility |
 | --- | --- | --- |
-| `entityOperationSignaled` | One-way operation | Put it in the entity's queue. Honor `scheduledTime`. |
-| `entityOperationCalled` | Request/response operation, with `parentInstanceId` / `parentExecutionId` | Put it in the queue. After it runs, send `EntityOperationCompleted { requestId, output }` or `EntityOperationFailed { requestId, failureDetails }` to the parent orchestration. |
-| `entityLockRequested` | Enter a critical section on `lockSet` (sorted entity IDs) | Acquire the locks in `lockSet` order. While an entity is locked, it accepts operations only from the lock holder (`lockedBy`). When all are held, send `EntityLockGranted { criticalSectionId }` to the orchestration. |
-| `entityUnlockSent` | Leave the critical section | Release the lock on `targetInstanceId`. If the orchestration finishes while holding locks, the .NET worker appends unlocks automatically (`InsertEntityUnlocksOnCompletion`). |
+| `entityOperationSignaled` | One-way operation | Put the operation in the queue of the entity. Do not deliver it before `scheduledTime`. |
+| `entityOperationCalled` | Request/response operation, with `parentInstanceId` and `parentExecutionId` | Put the operation in the queue. After the operation runs, send `EntityOperationCompleted { requestId, output }` or `EntityOperationFailed { requestId, failureDetails }` to the parent orchestration. |
+| `entityLockRequested` | Start a critical section on `lockSet` (sorted entity IDs) | Get the locks in the sequence of `lockSet`. A locked entity accepts operations only from the lock holder (`lockedBy`). When the orchestration has all the locks, send `EntityLockGranted { criticalSectionId }` to the orchestration. |
+| `entityUnlockSent` | Stop the critical section | Release the lock on `targetInstanceId`. If the orchestration completes while it holds locks, the .NET worker adds the unlocks automatically (`InsertEntityUnlocksOnCompletion`). |
 
-**From a client:** `SignalEntity { instanceId, name (operation), input, requestId, scheduledTime }` enqueues a signal.
+**From a client:** `SignalEntity { instanceId, name (operation), input, requestId, scheduledTime }` puts a signal in the queue.
 
-**Dispatch:** when an entity has queued operations and is not running, send
+**Dispatch:** When an entity has operations in its queue and does not run, send this work item:
 
 ```text
 WorkItem.entityRequestV2 = EntityRequest {
   instanceId, executionId,
-  entityState,            // null if the entity doesn't exist yet
+  entityState,            // null if the entity does not exist yet
   operationRequests[]     // HistoryEvents: entityOperationSignaled / entityOperationCalled
 }
 ```
@@ -341,75 +354,79 @@ WorkItem.entityRequestV2 = EntityRequest {
 
 | Field | Meaning |
 | --- | --- |
-| `results[i]` | Outcome of operation *i* (success or failure). It may cover **fewer** operations than were sent. Keep the remainder queued. |
-| `operationInfos[i]` | `requestId` and `responseDestination` (null for signals). Tells you where to send each result. |
-| `actions` | `sendSignal` (signal another entity, optionally scheduled) and `startNewOrchestration` (fire-and-forget orchestration start) |
-| `entityState` | The new serialized state. **Null means the entity was deleted.** |
-| `failureDetails` | A framework-level failure. **Commit nothing.** Abandon the batch and retry it later. |
-| `requiresState` | The worker needed state that wasn't sent. Re-dispatch with state. |
+| `results[i]` | The result of operation *i* (success or failure). The list can have **fewer** results than the number of operations that the backend sent. Keep the other operations in the queue. |
+| `operationInfos[i]` | `requestId` and `responseDestination` (null for signals). This field tells you where to send each result. |
+| `actions` | `sendSignal` (send a signal to a different entity, with an optional schedule) and `startNewOrchestration` (start an orchestration and do not wait for it) |
+| `entityState` | The new serialized state. **Null means that the operations deleted the entity.** |
+| `failureDetails` | A framework failure. **Do not commit the batch.** Abandon the batch and try it again later. |
+| `requiresState` | The worker did not receive the state that it must have. Send the batch again with the state. |
 
-Commit atomically: the new state, removal of the processed operations from the queue, the response messages, and the action messages.
+Commit these items atomically: the new state, the removal of the processed operations from the queue, the response messages, and the action messages.
 
-## 8. Abandoning work items
+## 8. Abandon work items
 
-`AbandonTaskOrchestratorWorkItem`, `AbandonTaskActivityWorkItem`, and `AbandonTaskEntityWorkItem` each take a `completionToken`. The worker calls them when:
+`AbandonTaskOrchestratorWorkItem`, `AbandonTaskActivityWorkItem`, and `AbandonTaskEntityWorkItem` each take a `completionToken`. The worker calls these RPCs in these conditions:
 
-- it hit an unexpected local error,
-- an orchestration filter rejected the instance,
-- or there was a version mismatch with `VersionFailureStrategy.Reject`.
+- An unexpected local error occurred.
+- An orchestration filter rejected the instance.
+- The version did not agree, and the strategy is `VersionFailureStrategy.Reject`.
 
-Effect: release the lease and make the work available again, ideally after a short delay so the same worker doesn't immediately get it back. **Nothing from the abandoned execution may be committed.** The inbox messages stay in the inbox.
+Result: release the lease and make the work available again. If possible, add a short delay, so that the same worker does not immediately get the work again. **Do not commit data from the abandoned execution.** The inbox messages stay in the inbox.
 
 ## 9. Client (management) RPCs
 
-| RPC | Semantics a backend should implement |
+| RPC | Semantics that a backend must implement |
 | --- | --- |
-| `StartInstance(CreateInstanceRequest)` | Create the instance with status `PENDING`, and enqueue `ExecutionStarted { name, version, input, tags, parentTraceContext, scheduledStartTimestamp, orchestrationInstance = { instanceId, new executionId } }`. If `instanceId` is empty, generate one. **Reuse policy:** `orchestrationIdReusePolicy.replaceableStatus` lists the *current* statuses that may be overwritten. If the instance exists in any other status → `ALREADY_EXISTS`. With no policy, the test host does no check and always overwrites ([ProtoUtils.ConvertReusePolicyToDedupeStatuses](../src/Client/Grpc/ProtoUtils.cs) returns `null`). A safer default for a real backend is to reject when the instance is `PENDING`, `RUNNING`, or `SUSPENDED`, and replace when it is terminal. Replacing discards the old history. `scheduledStartTimestamp` delays the first episode. Returns `instanceId`. |
-| `GetInstance(GetInstanceRequest)` | `exists = false` if unknown. Otherwise return `OrchestrationState`. Include `input`, `output`, `customStatus`, and `failureDetails` **only if** `getInputsAndOutputs` is set. Fill every metadata field: `name`, `version`, status, created / lastUpdated / completed / scheduledStart timestamps, `executionId`, `parentInstanceId`, `tags`. The test host leaves several of these empty. |
-| `WaitForInstanceStart(GetInstanceRequest)` | Block until the instance exists and its status is not `PENDING`, or the call is cancelled or hits its deadline. Then return the same payload as `GetInstance`. Prefer change notifications over polling (the test host polls every 500 ms). |
-| `WaitForInstanceCompletion(GetInstanceRequest)` | Block until the status is terminal (`COMPLETED`, `FAILED`, `TERMINATED`, `CANCELED`). The client may also apply its own deadline. |
-| `RaiseEvent(RaiseEventRequest)` | Enqueue `EventRaised { name, input }` to the instance. For an unknown instance the .NET client has no special mapping. Either return `NOT_FOUND` or buffer the event until the instance starts. Document which you chose. |
-| `TerminateInstance(TerminateRequest)` | Enqueue `ExecutionTerminated { input = output, recurse = recursive }`. With `recursive`, also terminate running sub-orchestrations. Ignore terminal instances. |
-| `SuspendInstance` / `ResumeInstance` | Enqueue `ExecutionSuspended` / `ExecutionResumed { input = reason }`. The worker buffers other events while suspended. The backend sets the status to `SUSPENDED` / `RUNNING` when the episode that contains the event commits. |
-| `RewindInstance(RewindInstanceRequest)` | Only for `FAILED` instances (`FAILED_PRECONDITION` otherwise, `NOT_FOUND` if unknown). See [§12.6](#126-rewind). Return `UNIMPLEMENTED` if not supported. |
-| `RestartInstance(RestartInstanceRequest)` | Only for terminal instances (`FAILED_PRECONDITION` otherwise, `NOT_FOUND` if unknown). Start a new execution with the original name, version, and input, under the same ID or a new one (`restartWithNewInstanceId`). Returns the instance ID used. |
-| `QueryInstances(QueryInstancesRequest)` | Filter by `runtimeStatus[]`, `createdTimeFrom/To`, `instanceIdPrefix`. Page by `maxInstanceCount` and an opaque `continuationToken`. Include payloads only if `fetchInputsAndOutputs`. Return a non-null `continuationToken` only if more results may exist. |
-| `ListInstanceIds(ListInstanceIdsRequest)` | Lightweight paging over instance IDs filtered by `runtimeStatus[]` and **completed**-time range. `lastInstanceKey` is the paging cursor. |
-| `PurgeInstances(PurgeInstancesRequest)` | `oneof`: a single `instanceId`, a `purgeInstanceFilter` (created range, statuses, optional `timeout`), or an `instanceBatch` (up to 500 IDs). Delete **terminal** instances only: their history, inbox, and stored payloads. `recursive` also purges sub-orchestrations. Return `deletedInstanceCount`. When the purge stopped because of the timeout, set `isComplete = false`, and the client calls again. |
-| `StreamInstanceHistory(StreamInstanceHistoryRequest)` | Stream `HistoryChunk`s of the requested execution (latest if `executionId` is empty). `NOT_FOUND` if unknown. See [§5.1](#51-orchestratorrequest-backend--worker) for `forWorkItemProcessing`. Keep chunks well under the gRPC message limit; the test host uses 256 KiB. |
-| `CreateTaskHub(recreateIfExists)` / `DeleteTaskHub` | Provision or tear down the task hub's storage. |
-| `SkipGracefulOrchestrationTerminations` | Mark up to 500 instances `TERMINATED` directly in storage, without running an episode. Return the IDs it could not terminate: already terminal, holding entity locks, not orchestrations, or missing. |
-| `SignalEntity` | See [§7.1](#71-v2-entity-flow-recommended). |
+| `StartInstance(CreateInstanceRequest)` | Create the instance with the status `PENDING`. Put `ExecutionStarted { name, version, input, tags, parentTraceContext, scheduledStartTimestamp, orchestrationInstance = { instanceId, new executionId } }` in the queue. If `instanceId` is empty, generate an ID. **Reuse policy:** `orchestrationIdReusePolicy.replaceableStatus` is a list of the *current* statuses that the backend can overwrite. If the instance exists in a different status, return `ALREADY_EXISTS`. If there is no policy, the test host does no check and always overwrites the instance ([ProtoUtils.ConvertReusePolicyToDedupeStatuses](../src/Client/Grpc/ProtoUtils.cs) returns `null`). For a real backend, this default is safer: reject the request when the instance is `PENDING`, `RUNNING`, or `SUSPENDED`, and replace the instance when it is terminal. A replacement discards the old history. `scheduledStartTimestamp` delays the first episode. The RPC returns `instanceId`. |
+| `GetInstance(GetInstanceRequest)` | If the instance is unknown, return `exists = false`. If not, return `OrchestrationState`. Return `input`, `output`, `customStatus`, and `failureDetails` **only if** `getInputsAndOutputs` is set. Fill all metadata fields: `name`, `version`, status, the created, lastUpdated, completed, and scheduledStart timestamps, `executionId`, `parentInstanceId`, and `tags`. The test host leaves some of these fields empty. |
+| `WaitForInstanceStart(GetInstanceRequest)` | Wait until the instance exists and its status is not `PENDING`. Also stop when the client cancels the call or the deadline expires. Then return the same data as `GetInstance`. If possible, use change notifications instead of polling. (The test host polls each 500 ms.) |
+| `WaitForInstanceCompletion(GetInstanceRequest)` | Wait until the status is terminal (`COMPLETED`, `FAILED`, `TERMINATED`, `CANCELED`). The client can also use its own deadline. |
+| `RaiseEvent(RaiseEventRequest)` | Put `EventRaised { name, input }` in the queue of the instance. The .NET client has no special mapping for an unknown instance. Return `NOT_FOUND`, or keep the event until the instance starts. Write your selection in the documentation of your backend. |
+| `TerminateInstance(TerminateRequest)` | Put `ExecutionTerminated { input = output, recurse = recursive }` in the queue. If `recursive` is set, also terminate the running sub-orchestrations. Do not change terminal instances. |
+| `SuspendInstance` / `ResumeInstance` | Put `ExecutionSuspended` or `ExecutionResumed { input = reason }` in the queue. While the instance is suspended, the worker keeps the other events in a buffer. When the episode with the event commits, the backend sets the status to `SUSPENDED` or `RUNNING`. |
+| `RewindInstance(RewindInstanceRequest)` | Only for `FAILED` instances. For other statuses, return `FAILED_PRECONDITION`. For an unknown instance, return `NOT_FOUND`. Refer to [§12.6](#126-rewind). If the backend does not support rewind, return `UNIMPLEMENTED`. |
+| `RestartInstance(RestartInstanceRequest)` | Only for terminal instances. For other statuses, return `FAILED_PRECONDITION`. For an unknown instance, return `NOT_FOUND`. Start a new execution with the original name, version, and input. Use the same ID or a new ID (`restartWithNewInstanceId`). Return the instance ID that the backend used. |
+| `QueryInstances(QueryInstancesRequest)` | Filter by `runtimeStatus[]`, `createdTimeFrom/To`, and `instanceIdPrefix`. Use `maxInstanceCount` and an opaque `continuationToken` for the pages. Return payloads only if `fetchInputsAndOutputs` is set. Return a `continuationToken` that is not null only if more results can exist. |
+| `ListInstanceIds(ListInstanceIdsRequest)` | Return pages of instance IDs. Filter by `runtimeStatus[]` and by a range of **completion** times. `lastInstanceKey` is the cursor for the pages. |
+| `PurgeInstances(PurgeInstancesRequest)` | `oneof`: a single `instanceId`, a `purgeInstanceFilter` (creation-time range, statuses, optional `timeout`), or an `instanceBatch` (a maximum of 500 IDs). Delete **terminal** instances only, with their history, inbox, and stored payloads. `recursive` also purges sub-orchestrations. Return `deletedInstanceCount`. If the purge stopped because of the timeout, set `isComplete = false`. The client then calls the RPC again. |
+| `StreamInstanceHistory(StreamInstanceHistoryRequest)` | Stream the `HistoryChunk` items of the requested execution. If `executionId` is empty, use the latest execution. If the instance is unknown, return `NOT_FOUND`. For `forWorkItemProcessing`, refer to [§5.1](#51-orchestratorrequest-backend--worker). Keep the chunks much smaller than the gRPC message limit. The test host uses 256 KiB. |
+| `CreateTaskHub(recreateIfExists)` / `DeleteTaskHub` | Create or remove the storage of the task hub. |
+| `SkipGracefulOrchestrationTerminations` | Set a maximum of 500 instances to `TERMINATED` directly in storage, without an episode. Return the IDs that the backend could not terminate. These are instances that are already terminal, that hold entity locks, that are not orchestrations, or that do not exist. |
+| `SignalEntity` | Refer to [§7.1](#71-v2-entity-flow-recommended). |
 | `GetEntity(instanceId, includeState)` | `EntityMetadata { instanceId, lastModifiedTime, backlogQueueSize, lockedBy, serializedState? }` |
-| `QueryEntities(EntityQuery)` | Filter by ID prefix and last-modified range. Paged. `includeTransient` also returns entities with no state that still have queued work or locks. |
-| `CleanEntityStorage` | Remove empty entities (`removeEmptyEntities`) and release locks held by orchestrations that are no longer running (`releaseOrphanedLocks`). Paged. |
+| `QueryEntities(EntityQuery)` | Filter by ID prefix and by a range of last-modified times. The results have pages. `includeTransient` also returns entities that have no state but have queued work or locks. |
+| `CleanEntityStorage` | Remove empty entities (`removeEmptyEntities`). Release the locks of orchestrations that stopped (`releaseOrphanedLocks`). The results have pages. |
 
-The optional **`LargePayloadPurge`** service ([large_payload_purge.proto](../src/Grpc/durable-task-scheduler/large_payload_purge.proto)) lets a backend hand blob deletion to workers when payloads are externalized by the SDK into storage only the worker can reach. When the backend owns the payload store itself, as in [§22](#22-large-payloads-on-the-file-system), you don't need it. Return `UNIMPLEMENTED`.
+The optional **`LargePayloadPurge`** service ([large_payload_purge.proto](../src/Grpc/durable-task-scheduler/large_payload_purge.proto)) lets a backend give blob deletion to workers. This is useful when the SDK externalizes payloads into storage that only the worker can access. If the backend owns the payload store, as in [§22](#22-large-payloads-on-the-file-system), this service is not necessary. Return `UNIMPLEMENTED`.
 
 ## 10. History event catalog
 
-"Origin" says what creates each event. **A** means the backend creates it from an action, **M** means it arrives as a message and enters history when an episode processes it, and **B** means the backend creates it on its own.
+The "Origin" column tells which component creates each event:
+
+- **A**: The backend creates the event from an action.
+- **M**: The event comes as a message. It goes into the history when an episode processes it.
+- **B**: The backend creates the event independently.
 
 | Event | Origin | Key fields | Notes |
 | --- | --- | --- | --- |
-| `orchestratorStarted` | B | timestamp | First event of every episode. Its timestamp is the orchestrator's "now". |
-| `orchestratorCompleted` | B | — | Last event of every committed episode |
-| `executionStarted` | M | name, version, input, orchestrationInstance, parentInstance, scheduledStartTimestamp, parentTraceContext, orchestrationSpanID, tags | First real event of an execution |
+| `orchestratorStarted` | B | timestamp | The first event of each episode. Its timestamp is the "now" of the orchestrator. |
+| `orchestratorCompleted` | B | — | The last event of each committed episode |
+| `executionStarted` | M | name, version, input, orchestrationInstance, parentInstance, scheduledStartTimestamp, parentTraceContext, orchestrationSpanID, tags | The first real event of an execution |
 | `executionCompleted` | A | orchestrationStatus, result, failureDetails | Terminal |
 | `executionTerminated` | M | input (reason), recurse | |
 | `executionSuspended` / `executionResumed` | M | input (reason) | |
-| `executionRewound` | M | reason, plus parent fields when rewinding a sub-orchestration | See [§12.6](#126-rewind) |
+| `executionRewound` | M | reason, and the parent fields for the rewind of a sub-orchestration | Refer to [§12.6](#126-rewind) |
 | `taskScheduled` | A | name, version, input, tags, parentTraceContext | eventId = action id |
 | `taskCompleted` / `taskFailed` | M | taskScheduledId, result / failureDetails | |
 | `timerCreated` | A | fireAt | eventId = action id |
-| `timerFired` | M | fireAt, timerId | Delivered no earlier than `fireAt` |
+| `timerFired` | M | fireAt, timerId | The backend delivers it at `fireAt` or later |
 | `subOrchestrationInstanceCreated` | A | instanceId, name, version, input, tags | eventId = action id |
 | `subOrchestrationInstanceCompleted` / `Failed` | M | taskScheduledId, result / failureDetails | |
 | `eventSent` | A | instanceId, name, input | |
 | `eventRaised` | M | name, input | |
-| `continueAsNew` | — | input | Legacy. Not produced by current SDKs. |
-| `genericEvent`, `historyState` | — | | Rare or legacy |
-| `entityOperationSignaled` / `Called` | A (orchestration side) / M (entity side) | requestId, operation, input, scheduledTime, parent / target IDs | Some fields are filled only in messages, others only in histories. See the proto comments. |
+| `continueAsNew` | — | input | Legacy. Current SDKs do not make this event. |
+| `genericEvent`, `historyState` | — | | Seldom used, or legacy |
+| `entityOperationSignaled` / `Called` | A (orchestration side) / M (entity side) | requestId, operation, input, scheduledTime, parent / target IDs | Some fields have values only in messages. Other fields have values only in histories. Refer to the comments in the proto file. |
 | `entityLockRequested` / `entityUnlockSent` | A | criticalSectionId, lockSet, position, parent / target IDs | |
 | `entityLockGranted` | M | criticalSectionId | |
 | `entityOperationCompleted` / `Failed` | M | requestId, output / failureDetails | |
@@ -433,9 +450,9 @@ stateDiagram-v2
     TERMINATED --> PENDING: StartInstance (reuse policy) / RestartInstance
 ```
 
-`CONTINUED_AS_NEW` appears as a status only briefly inside an episode, before the next execution starts. `CANCELED` is defined but unused by current SDKs.
+`CONTINUED_AS_NEW` is a status only for a short time in an episode, before the next execution starts. `CANCELED` has a definition, but current SDKs do not use it.
 
-## 12. End-to-end walkthroughs
+## 12. End-to-end examples
 
 ### 12.1 Orchestration that calls one activity
 
@@ -462,83 +479,83 @@ sequenceDiagram
     B-->>C: OrchestrationState(COMPLETED, output)
 ```
 
-If both results of a fan-out are already in the inbox, one episode can process them together. How messages are batched into episodes is up to the backend.
+If the two results of a fan-out are both in the inbox, one episode can process them together. The backend selects how to put messages into batches for episodes.
 
 ### 12.2 Durable timer
 
 1. The worker returns `createTimer#3 { fireAt = T }`.
-2. The backend appends `TimerCreated#3` to history and stores a delayed message `TimerFired { timerId = 3, fireAt = T }` that becomes visible at `T`.
-3. At or after `T`, the message triggers an episode with `newEvents = [OrchestratorStarted, TimerFired#3]`.
+2. The backend adds `TimerCreated#3` to the history. It stores a delayed message `TimerFired { timerId = 3, fireAt = T }` that becomes visible at `T`.
+3. At `T` or later, the message starts an episode with `newEvents = [OrchestratorStarted, TimerFired#3]`.
 
-Timers must survive backend restarts, so persist them. Never keep them only in memory (the test host uses `Task.Delay`).
+Timers must stay available after a backend restart. Thus, persist them. Do not keep timers only in memory. (The test host uses `Task.Delay`.)
 
 ### 12.3 Sub-orchestration
 
 1. The parent returns `createSubOrchestration#5 { instanceId = "child", name, input }`.
-2. The backend appends `SubOrchestrationInstanceCreated#5` to the parent's history and enqueues `ExecutionStarted { parentInstance = { taskScheduledId = 5, orchestrationInstance = parent } }` to `child`.
-3. When the child completes, its completion action produces `SubOrchestrationInstanceCompleted { taskScheduledId = 5, result }` for the parent.
-4. If `child` already exists and is running, fail the parent's task with `SubOrchestrationInstanceFailed`. Don't hijack the existing instance.
+2. The backend adds `SubOrchestrationInstanceCreated#5` to the history of the parent. It puts `ExecutionStarted { parentInstance = { taskScheduledId = 5, orchestrationInstance = parent } }` in the queue of `child`.
+3. When the child completes, its completion action makes `SubOrchestrationInstanceCompleted { taskScheduledId = 5, result }` for the parent.
+4. If `child` already exists and runs, fail the task of the parent with `SubOrchestrationInstanceFailed`. Do not take control of the existing instance.
 
 ### 12.4 External events
 
-`RaiseEvent` (from a client) or `sendEvent` (from another orchestration) produces `EventRaised { name, input }` in the target's inbox. The orchestrator SDK matches it by name to a pending `WaitForExternalEvent`, or buffers it. If the orchestration calls `ContinueAsNew(preserveUnprocessedEvents: true)`, the buffered events come back as `carryoverEvents`. The test host also re-adds self-targeted `EventRaised` messages emitted during continue-as-new.
+`RaiseEvent` (from a client) or `sendEvent` (from a different orchestration) puts `EventRaised { name, input }` in the inbox of the target. The orchestrator SDK finds the pending `WaitForExternalEvent` with the same name, or it keeps the event in a buffer. If the orchestration calls `ContinueAsNew(preserveUnprocessedEvents: true)`, the buffered events come back as `carryoverEvents`. The test host also adds the `EventRaised` messages that an instance sends to itself during continue-as-new.
 
 ### 12.5 Continue-as-new
 
-The response contains `completeOrchestration { status = CONTINUED_AS_NEW, result = newInput, newVersion?, carryoverEvents[] }`. The backend:
+The response has `completeOrchestration { status = CONTINUED_AS_NEW, result = newInput, newVersion?, carryoverEvents[] }`. The backend does these steps:
 
-1. throws away all other outgoing messages from this response,
-2. starts a new execution: a new `executionId`, history reset to `[OrchestratorStarted, ExecutionStarted(newInput), ...carryoverEvents]`,
-3. and runs the next episode right away.
+1. It discards all other outgoing messages from this response.
+2. It starts a new execution with a new `executionId`. The history changes to `[OrchestratorStarted, ExecutionStarted(newInput), ...carryoverEvents]`.
+3. It runs the next episode immediately.
 
-Messages that arrive later for the old `executionId`, such as late activity results, are dropped.
+The backend discards messages for the old `executionId` that come later, for example late activity results.
 
 ### 12.6 Rewind
 
-Rewind is a two-step handshake ([RewindOrchestrationHandler.cs](../src/Worker/Grpc/RewindOrchestrationHandler.cs)):
+Rewind is a handshake in two steps ([RewindOrchestrationHandler.cs](../src/Worker/Grpc/RewindOrchestrationHandler.cs)):
 
-1. `RewindInstance(id, reason)`. The instance must be `FAILED`. The backend enqueues `ExecutionRewound { reason }` and dispatches an episode whose `newEvents` are **exactly** `[OrchestratorStarted, ExecutionRewound]`. `pastEvents` still contains the failed history, including `ExecutionCompleted(FAILED)`.
-2. The worker returns a single `rewindOrchestration { newHistory }` action. The new history has the failed tasks, failed sub-orchestrations, their `TaskScheduled` entries, and the `ExecutionCompleted` removed, and the `ExecutionStarted` has a **new execution ID**.
-3. The backend **replaces** the history with `newHistory`, sets the status back to `RUNNING`, and:
-   - re-runs the failed activities by dispatching another episode,
-   - and sends rewinds to the failed sub-orchestrations (filling `parentExecutionId`, `instanceId`, and `parentTraceContext` in their `ExecutionRewound`).
-4. A second `ExecutionRewound` delivered on a history that has no `ExecutionCompleted` just restarts normal execution.
+1. The client calls `RewindInstance(id, reason)`. The instance must be `FAILED`. The backend puts `ExecutionRewound { reason }` in the queue. It sends an episode with **exactly** these `newEvents`: `[OrchestratorStarted, ExecutionRewound]`. `pastEvents` still contains the failed history, with `ExecutionCompleted(FAILED)`.
+2. The worker returns one `rewindOrchestration { newHistory }` action. The worker removed these events from the new history: the failed tasks, the failed sub-orchestrations, their `TaskScheduled` entries, and `ExecutionCompleted`. The `ExecutionStarted` event in the new history has a **new execution ID**.
+3. The backend **replaces** the history with `newHistory` and sets the status to `RUNNING` again. Then it does these steps:
+   - It sends a new episode, so that the failed activities run again.
+   - It sends rewinds to the failed sub-orchestrations. In their `ExecutionRewound` events, it sets `parentExecutionId`, `instanceId`, and `parentTraceContext`.
+4. If the backend delivers a second `ExecutionRewound` on a history without `ExecutionCompleted`, the execution continues as usual.
 
-This is the most intricate flow. Implement it last, and test it against the DTS emulator if you can ([test/Grpc.IntegrationTests/DtsRewindIntegrationTests.cs](../test/Grpc.IntegrationTests/DtsRewindIntegrationTests.cs)).
+This flow is the most complex. Implement it last. If possible, test it against the DTS emulator ([test/Grpc.IntegrationTests/DtsRewindIntegrationTests.cs](../test/Grpc.IntegrationTests/DtsRewindIntegrationTests.cs)).
 
-## 13. Backend obligations checklist
+## 13. Backend requirements
 
-1. **One active episode per instance.** Never dispatch two orchestration work items for the same instance at the same time. The same goes for entities.
-2. **Atomic episode commit.** History append, status, consumed inbox messages, and produced messages all become visible together, or not at all.
-3. **Episodes replay deterministically.** `pastEvents` must be exactly what was committed, in order, with the original timestamps.
-4. **At-least-once delivery, exactly-once effect.** Re-delivery is fine. Committing two results for the same delivery is not. Validate tokens and dedupe messages ([§21](#21-idempotency-and-deduplication)).
+1. **One active episode for each instance.** Do not send two orchestration work items for the same instance at the same time. This rule also applies to entities.
+2. **Atomic episode commit.** The history append, the status, the consumed inbox messages, and the new messages become visible together. If the commit fails, none of them become visible.
+3. **Deterministic replay of episodes.** `pastEvents` must be exactly the committed events, in the same sequence, with the original timestamps.
+4. **At-least-once delivery, exactly-once effect.** The backend can deliver work again. It must not commit two results for the same delivery. Validate tokens and remove duplicate messages ([§21](#21-idempotency-and-deduplication)).
 5. **Durable timers and scheduled starts.**
-6. **Execution scoping.** Route responses with their `executionId`, and drop stale ones.
-7. **Respect the worker's limits:** the concurrency limits, work-item filters, and capabilities in `GetWorkItemsRequest`.
-8. **Keep the stream alive** with `healthPing`s, and tolerate reconnects.
-9. **Keep nullable strings nullable.** Never parse payloads.
-10. **Use the status codes from [§3.4](#34-status-codes)** so the SDK raises the right exceptions.
-11. **Lease expiry.** If a worker vanishes mid-episode, the work must eventually be re-delivered.
-12. **Parent notification.** Every terminal sub-orchestration reports back to its parent, unless it was purged or the parent was terminated.
+6. **Execution scope.** Send responses with their `executionId`. Discard old responses.
+7. **Obey the limits of the worker:** the concurrency limits, the work-item filters, and the capabilities in `GetWorkItemsRequest`.
+8. **Keep the stream alive** with `healthPing` messages. Accept reconnections.
+9. **Keep nullable strings nullable.** Do not parse payloads.
+10. **Use the status codes in [§3.4](#34-status-codes)**, so that the SDK throws the correct exceptions.
+11. **Lease expiry.** If a worker stops during an episode, the backend must deliver the work again after some time.
+12. **Parent notification.** Each terminal sub-orchestration sends its result to its parent. There are two exceptions: a purge removed the sub-orchestration, or the parent is terminated.
 
-## 14. What the in-process test host does not do
+## 14. Limits of the in-process test host
 
-The test host is a good guide to *message flow*, but it was built for tests. Don't copy these simplifications:
+The test host is a good guide to the *message flow*, but it is for tests. Do not copy these simplifications:
 
-| Area | Test host behavior | Production expectation |
+| Area | Test host behavior | Production requirement |
 | --- | --- | --- |
-| Durability | Everything is in memory. Timers use `Task.Delay`. | Persist all state, messages, and timers. |
-| Workers | Exactly one `GetWorkItems` stream | Many workers, with load spread across them |
-| Leases | `LockedUntilUtc = DateTime.MaxValue`. No renewal, no expiry. | Leases that expire and can be renewed ([§20](#20-leases-and-completion-tokens)) |
-| Abandon RPCs | Return immediately and do nothing. The pending work stays pending until the process restarts. | Release the lease and requeue. |
-| Entities | Not implemented (`CompleteEntityTask`, `SignalEntity`, `GetEntity`, `QueryEntities`, `CleanEntityStorage`, `AbandonTaskEntityWorkItem` return `UNIMPLEMENTED`) | Implement V2 ([§7](#7-entity-work-items)). |
-| Ignored actions | `terminateOrchestration`, `sendEntityMessage`, `rewindOrchestration` are logged and ignored | Implement them. |
-| Missing RPCs | `RewindInstance`, `ListInstanceIds`, `SkipGracefulOrchestrationTerminations` → `UNIMPLEMENTED` | Implement them, or return `UNIMPLEMENTED` on purpose. |
-| Recursive terminate and purge | `recursive` flags are ignored | Follow parent/child links. |
+| Durability | All data is in memory. Timers use `Task.Delay`. | Persist all state, messages, and timers. |
+| Workers | Only one `GetWorkItems` stream | Many workers, with the load divided across them |
+| Leases | `LockedUntilUtc = DateTime.MaxValue`. No renewal and no expiry. | Leases that expire and that you can renew ([§20](#20-leases-and-completion-tokens)) |
+| Abandon RPCs | Return immediately and do nothing. The pending work stays pending until the process restarts. | Release the lease and put the work in the queue again. |
+| Entities | Not implemented. `CompleteEntityTask`, `SignalEntity`, `GetEntity`, `QueryEntities`, `CleanEntityStorage`, and `AbandonTaskEntityWorkItem` return `UNIMPLEMENTED`. | Implement V2 ([§7](#7-entity-work-items)). |
+| Actions without effect | The test host logs `terminateOrchestration`, `sendEntityMessage`, and `rewindOrchestration`, and does nothing more. | Implement them. |
+| Missing RPCs | `RewindInstance`, `ListInstanceIds`, and `SkipGracefulOrchestrationTerminations` return `UNIMPLEMENTED`. | Implement them. If you do not implement them, return `UNIMPLEMENTED`. |
+| Recursive terminate and purge | The test host does not use the `recursive` flags. | Follow the parent and child links. |
 | Purge by `instanceBatch` | Not supported | Supported |
-| `GetInstance` fields | `version`, `executionId`, `completedTimestamp`, `parentInstanceId`, `scheduledStartTimestamp` left empty | Fill them all. |
-| Message dedupe | None (`TODO` in `FilterAndSortMessages`) | Required |
-| Query paging | Index into a dictionary snapshot | A stable, ordered cursor |
+| `GetInstance` fields | `version`, `executionId`, `completedTimestamp`, `parentInstanceId`, and `scheduledStartTimestamp` are empty. | Fill all of these fields. |
+| Message deduplication | None (`TODO` in `FilterAndSortMessages`) | Necessary |
+| Query pages | An index into a dictionary snapshot | A stable, sorted cursor |
 
 ---
 
@@ -546,30 +563,30 @@ The test host is a good guide to *message flow*, but it was built for tests. Don
 
 ## 15. Assumptions and design goals
 
-**What the database provides**
+**Properties of the database**
 
 | Capability | Assumption |
 | --- | --- |
-| Atomicity | A single document write (insert, replace, patch, delete) is atomic. **No multi-document transactions.** |
-| Concurrency control | Every document has a version or ETag. A write can be conditional ("replace only if version = v"; "create only if absent"). |
-| Change stream | An ordered stream (per partition at least) of insert, update, and delete events, with a resumable cursor. Delivery is at least once. |
-| Queries | Secondary indexes on a few fields, for example `(kind, status, createdAt)`. |
-| Document size | Bounded (often 1–16 MB). Large values must live outside the document. |
-| Large values | Stored on a file system reachable from every backend node (for example a shared or network file system). Documents keep references. |
+| Atomicity | A single document write (insert, replace, patch, or delete) is atomic. **There are no multi-document transactions.** |
+| Concurrency control | Each document has a version or an ETag. A write can have a condition, for example "replace only if version = v" or "create only if the document does not exist". |
+| Change stream | A sorted stream of insert, update, and delete events, at least for each partition. The stream has a cursor that lets you continue after a stop. Delivery is at least once. |
+| Queries | Secondary indexes on some fields, for example `(kind, status, createdAt)`. |
+| Document size | There is a maximum size, usually 1–16 MB. Large values must be outside the document. |
+| Large values | A file system keeps the large values. All backend nodes can access this file system, for example a shared or network file system. Documents keep references to the files. |
 
 **Design goals**
 
-1. Meet every obligation in [§13](#13-backend-obligations-checklist), especially the **atomic episode commit**, using only single-document atomicity.
-2. React to change events instead of polling.
-3. Scale out horizontally: several backend nodes, many workers.
-4. Bounded document sizes, whatever the history length or payload size.
+1. Satisfy all requirements in [§13](#13-backend-requirements). The most important requirement is the **atomic episode commit**. Use only single-document atomicity.
+2. Use change events instead of polling.
+3. Scale out horizontally: more than one backend node, and many workers.
+4. Keep document sizes in a limit, for all history lengths and payload sizes.
 
-**The core idea.** Make the **instance document the unit of atomicity**. Everything an episode commit must change together goes into one conditional write of that document. That includes an **outbox** of produced messages. Everything else becomes either:
+**The core idea.** The **instance document is the unit of atomicity**. An episode commit must change some data together. Put all of that data into one conditional write of the instance document. This data contains an **outbox** of the new messages. All other data is in one of these two groups:
 
-- **write-before-commit and immutable**: history chunks and payload files, made visible only when the instance document references them, or
-- **derived after commit, and idempotent**: message fan-out, activity tasks, timers, and index updates, all driven from the change stream.
+- **Written before the commit, and immutable:** history chunks and payload files. They become visible only when the instance document refers to them.
+- **Derived after the commit, and idempotent:** message fan-out, activity tasks, timers, and index updates. The change stream controls all of these.
 
-This is the *transactional outbox* pattern, applied per instance.
+This is the *transactional outbox* pattern, applied to each instance.
 
 ## 16. Component overview
 
@@ -616,22 +633,22 @@ flowchart TB
 
 | Component | Responsibility |
 | --- | --- |
-| gRPC front end | Implements the RPCs. Thin: validates and translates to store operations. |
-| Connection manager | Tracks worker streams, their capabilities, filters, and free slots per kind. Serializes writes per stream. Sends `healthPing`s. |
-| Dispatchers | Pick ready work (from change events, plus a periodic catch-up scan), take a lease, build the work item, and send it to a worker stream with a free slot. |
-| Outbox relay | Consumes instance-document changes. Turns outbox entries into message, activity, and timer documents (idempotently), then trims the outbox. |
-| Timer promoter | Turns delayed messages into ready ones when they come due. |
-| Waiter hub | Resolves `WaitForInstanceStart` / `WaitForInstanceCompletion` calls from change events. |
-| Sweeper / GC | Expires leases, collects orphaned chunks and files, runs purge and retention. |
-| Payload service | Externalizes large values to the file system and resolves references. |
+| gRPC front end | Implements the RPCs. It is thin: it validates the requests and changes them into store operations. |
+| Connection manager | Records the worker streams, their capabilities, their filters, and their free slots for each kind of work. Serializes the writes to each stream. Sends `healthPing` messages. |
+| Dispatchers | Find ready work (from change events, and from a periodic catch-up scan). Get a lease. Build the work item. Send it to a worker stream that has a free slot. |
+| Outbox relay | Reads the changes to instance documents. Changes the outbox entries into message, activity, and timer documents (idempotently). Then removes the entries from the outbox. |
+| Timer promoter | Makes delayed messages ready when their time comes. |
+| Waiter hub | Completes the `WaitForInstanceStart` and `WaitForInstanceCompletion` calls from change events. |
+| Sweeper / GC | Expires leases. Removes orphaned chunks and files. Runs purge and retention. |
+| Payload service | Moves large values to the file system and resolves references. |
 
-All components are stateless apart from change-stream cursors and leases, which also live in the database ([§24](#24-scaling-out)).
+All components are stateless, except for the change-stream cursors and the leases. The cursors and the leases are also in the database ([§24](#24-scale-out)).
 
 ## 17. Data model
 
-All documents carry `hub` (task hub name), `id`, `kind`, and the database's version or ETag (shown as `_v`). Partition by `instanceId` wherever the database supports partition keys, so an instance's documents live together.
+All documents have these fields: `hub` (task hub name), `id`, `kind`, and the version or ETag of the database (shown as `_v`). If the database supports partition keys, use `instanceId` as the partition key. Then all documents of an instance are in the same partition.
 
-### 17.1 Instance document (`kind: "instance"`). The unit of atomicity.
+### 17.1 Instance document (`kind: "instance"`): the unit of atomicity
 
 ```jsonc
 {
@@ -655,24 +672,24 @@ All documents carry `hub` (task hub name), `id`, `kind`, and the database's vers
   "failureDetails": null,
   "traceContext": { "spanId": "...", "spanStartTime": "..." },
 
-  // History: an ordered list of immutable chunk ids (see 17.2). Only listed chunks are real.
+  // History: a sorted list of immutable chunk IDs (refer to 17.2). Only the chunks in this list are part of the history.
   "history": { "chunks": ["h|order-123|6f1c|0|a1b2", "h|order-123|6f1c|1|c3d4"], "eventCount": 9 },
 
-  // Inbox bookkeeping (see 17.3 and 21)
+  // Inbox records (refer to 17.3 and 21)
   "inbox": {
-    "consumedIds": ["m|...", "m|..."],    // bounded dedupe window
-    "pendingCount": 0                     // hint for "has work"; may be stale
+    "consumedIds": ["m|...", "m|..."],    // dedupe window with a size limit
+    "pendingCount": 0                     // shows if there is work; the value can be old
   },
 
-  // Transactional outbox: written atomically with the episode commit, drained by the relay
+  // Transactional outbox: the episode commit writes it atomically. The relay removes the entries.
   "outbox": [
     { "oid": "o|order-123|6f1c|e7|0", "type": "activity", "taskId": 0, "name": "Charge", "input": {"ref":"fs:v1:..."} },
     { "oid": "o|order-123|6f1c|e7|1", "type": "timer", "timerId": 1, "fireAt": "2026-10-26T11:00:00Z" }
   ],
 
-  // Lease for the single active episode (see 20)
+  // Lease for the single active episode (refer to 20)
   "lease": { "owner": "node-3", "token": "ord|order-123|e7|9f8e", "episode": 7, "expiresAt": "2026-10-26T10:05:05Z" },
-  "episode": 7,                           // monotonically increasing episode counter
+  "episode": 7,                           // episode counter; the value only increases
 
   "_v": "0x8D..."
 }
@@ -682,34 +699,36 @@ All documents carry `hub` (task hub name), `id`, `kind`, and the database's vers
 
 ```jsonc
 {
-  "id": "h|order-123|6f1c|1|c3d4",        // instance | execution | episode | random attempt id
+  "id": "h|order-123|6f1c|1|c3d4",        // instance | execution | episode | random attempt ID
   "kind": "history",
   "instanceId": "order-123",
   "executionId": "6f1c...",
   "episode": 1,
-  "events": [ /* HistoryEvent as protobuf-JSON or protobuf-binary (base64); large payload fields become refs */ ]
+  "events": [ /* HistoryEvent as protobuf JSON or protobuf binary (base64). Large payload fields are references. */ ]
 }
 ```
 
-A chunk becomes part of the history **only** once it is listed in `instance.history.chunks`. Chunks that aren't listed are orphans left by failed commits. The sweeper deletes them after a grace period.
+A chunk becomes part of the history **only** after `instance.history.chunks` contains its ID. A chunk that is not in the list is an orphan from a failed commit. The sweeper deletes orphans after a grace period.
 
-Store events in protobuf form (binary, or the canonical protobuf JSON mapping). Then `pastEvents` can be served without converting through another object model.
+Store events in protobuf format (binary, or the canonical protobuf JSON mapping). Then the backend can send `pastEvents` without a conversion through a different object model.
 
 ### 17.3 Message document (`kind: "message"`): the inbox, insert-only
 
 ```jsonc
 {
-  "id": "m|order-123|from:order-123:6f1c:e7:1",  // deterministic, see 21
+  "id": "m|order-123|from:order-123:6f1c:e7:1",  // deterministic, refer to 21
   "kind": "message",
   "instanceId": "order-123",              // target
-  "targetExecutionId": "6f1c...",         // null = any or current
-  "visibleAt": "2026-10-26T11:00:00Z",    // timers and scheduled starts; "now" for normal messages
-  "seq": 1730000000123,                   // ordering hint (source commit time + index)
+  "targetExecutionId": "6f1c...",         // null = any execution or the current execution
+  "visibleAt": "2026-10-26T11:00:00Z",    // for timers and scheduled starts; "now" for usual messages
+  "seq": 1730000000123,                   // sort hint (commit time of the source + index)
   "event": { "timerFired": { "timerId": 1, "fireAt": "..." }, "eventId": -1, "timestamp": "..." }
 }
 ```
 
-Messages are separate documents rather than an array in the target's instance document. That way, senders (other instances, the activity completion path, clients) **never contend** on the target's version: they only insert. The target "consumes" messages by recording their IDs in `inbox.consumedIds` during its own atomic commit. Message documents are deleted afterwards, which is safe because consumption has already been recorded ([§21](#21-idempotency-and-deduplication)).
+Messages are separate documents, not an array in the instance document of the target. Thus, senders (other instances, the activity completion path, and clients) **do not compete** for the version of the target. Senders only insert documents.
+
+The target "consumes" messages: it adds their IDs to `inbox.consumedIds` in its own atomic commit. After this, the backend deletes the message documents. This is safe, because the instance already has a record of the consumption ([§21](#21-idempotency-and-deduplication)).
 
 ### 17.4 Activity task document (`kind: "activity"`)
 
@@ -731,8 +750,8 @@ Messages are separate documents rather than an array in the target's instance do
   "id": "ent|@counter@user-42",
   "kind": "entity",
   "instanceId": "@counter@user-42",
-  "state": { "inline": "5" },             // null = entity does not exist
-  "lockedBy": null,                       // orchestration instance id holding the lock
+  "state": { "inline": "5" },             // null = the entity does not exist
+  "lockedBy": null,                       // ID of the orchestration instance that holds the lock
   "lockQueue": [],                        // pending lock requests (criticalSectionId, position, lockSet, parent)
   "inbox": { "consumedIds": [] },
   "outbox": [],
@@ -740,52 +759,58 @@ Messages are separate documents rather than an array in the target's instance do
 }
 ```
 
-Entity operations are message documents addressed to the entity, exactly like orchestration messages. The entity document follows the same commit-with-outbox pattern as instances.
+Entity operations are message documents for the entity, the same as orchestration messages. The entity document uses the same commit-with-outbox pattern as the instance document.
 
 ### 17.6 Other documents
 
 | Kind | Purpose |
 | --- | --- |
-| `hub` | Task hub metadata and settings (created by `CreateTaskHub`) |
-| `cursor` | Saved change-stream position per consumer group or partition |
-| `ownership` | Which backend node owns which partition ([§24](#24-scaling-out)) |
+| `hub` | Task hub metadata and settings. `CreateTaskHub` creates this document. |
+| `cursor` | The saved change-stream position for each consumer group or partition |
+| `ownership` | The backend node that owns each partition ([§24](#24-scale-out)) |
 | `payload-tombstone` | File references to delete after a purge ([§23](#23-queries-purge-and-retention)) |
 
 ## 18. Write protocols
 
-The notation `CAS(doc, v)` means "conditional replace, expecting version `v`". `CREATE` means "insert only if the ID doesn't exist".
+In this section, `CAS(doc, v)` means "conditional replace, if the version is `v`". `CREATE` means "insert only if the ID does not exist".
 
 ### 18.1 `StartInstance`
 
-1. Externalize the input if it's large ([§22](#22-large-payloads-on-the-file-system)).
+1. If the input is large, externalize it ([§22](#22-large-payloads-on-the-file-system)).
 2. Read `inst|{id}`.
-   - **Missing:** `CREATE` the instance document with `status = PENDING`, a new `executionId`, and `outbox = [ExecutionStarted → self]`. If the create fails because the ID now exists, re-read and apply the reuse policy.
-   - **Exists:** check `replaceableStatus` (or the default rule). If replacement is allowed, `CAS` the document to a fresh `PENDING` state with a new `executionId`, empty `history.chunks`, an empty outbox apart from `ExecutionStarted`, and no lease. The old history chunks become orphans for the GC. Otherwise return `ALREADY_EXISTS`.
-3. The relay turns the `ExecutionStarted` outbox entry into a message document (with `visibleAt = scheduledStartTimestamp ?? now`).
+   - **If the document does not exist:** `CREATE` the instance document with `status = PENDING`, a new `executionId`, and `outbox = [ExecutionStarted → self]`. If the create fails because the ID exists now, read the document again and apply the reuse policy.
+   - **If the document exists:** Do a check of `replaceableStatus` (or of the default rule). If the policy lets you replace the instance, `CAS` the document to a new `PENDING` state. The new state has a new `executionId`, an empty `history.chunks`, an outbox with only `ExecutionStarted`, and no lease. The old history chunks become orphans, and the GC removes them. If the policy does not let you replace the instance, return `ALREADY_EXISTS`.
+3. The relay changes the `ExecutionStarted` outbox entry into a message document, with `visibleAt = scheduledStartTimestamp ?? now`.
 
-> An alternative for step 2 is to write the `ExecutionStarted` message directly, then create the instance. Keeping it in the outbox means a crash can't leave a `PENDING` instance with no start message.
+> Another possible procedure for step 2: write the `ExecutionStarted` message directly, then create the instance. But if the message is in the outbox, a crash cannot leave a `PENDING` instance without a start message.
 
 ### 18.2 `RaiseEvent`, `TerminateInstance`, `SuspendInstance`, `ResumeInstance`, `SignalEntity`
 
-`CREATE` one message document addressed to the target. The message ID includes a client-supplied idempotency key where one exists (`requestId` for entities), or a fresh ULID otherwise. No instance-document write is needed, so these never conflict with a running episode.
+`CREATE` one message document for the target. If the client gives an idempotency key, the message ID contains it (`requestId` for entities). If not, the message ID contains a new ULID. These RPCs do not write the instance document. Thus, they do not conflict with a running episode.
 
-### 18.3 Dispatching an orchestration episode
+### 18.3 Dispatch an orchestration episode
 
-An instance is **ready** when it has visible, unconsumed messages, is not leased (or its lease has expired), and is not terminal (except for an `ExecutionStarted` that restarts it).
+An instance is **ready** when all of these conditions are true:
 
-1. A change event (a new message document, or an instance commit that left messages behind) tells the dispatcher that owns the partition that the instance may be ready ([§19](#19-using-the-change-stream)).
-2. **Acquire the lease:** `CAS(instance, v)` setting `lease = { owner, token = new, episode = episode + 1, expiresAt = now + leaseDuration }`. If it fails, someone else has the instance or it just changed. Re-read and decide again.
-3. Load the history: read the chunks in `history.chunks` (one batch read). Build `pastEvents`.
-4. Load the inbox: query `message` documents for `instanceId` where `visibleAt <= now` and `id ∉ inbox.consumedIds`, ordered by `seq`. Apply the filtering rules from [§5.1](#51-orchestratorrequest-backend--worker) (stale execution, terminal instance). Cap the batch size.
-5. Build `newEvents = [OrchestratorStarted(now), ...messages]`. Remember the message IDs in the lease context (in memory, keyed by token).
-6. Resolve payload references to inline values, unless the worker announced `LARGE_PAYLOADS` and the reference is something the worker can resolve ([§22.4](#224-two-layers-of-externalization)).
-7. Send `WorkItem { orchestratorRequest, completionToken = lease.token }` to a worker stream with a free orchestration slot that matches the filters. If the history is large and the worker supports it, set `requiresHistoryStreaming` and keep the snapshot (the chunk list) under the token.
+- It has visible messages that it did not consume.
+- It has no lease, or its lease expired.
+- It is not terminal. Exception: an `ExecutionStarted` message that restarts the instance.
 
-If no worker stream fits (because of filters or full slots), don't take the lease at all. Leave the instance ready.
+Do these steps:
 
-### 18.4 Completing an orchestration episode
+1. A change event tells the dispatcher that owns the partition that the instance can be ready ([§19](#19-how-to-use-the-change-stream)). The change event is a new message document, or an instance commit that left messages in the inbox.
+2. **Get the lease:** `CAS(instance, v)` and set `lease = { owner, token = new, episode = episode + 1, expiresAt = now + leaseDuration }`. If the CAS fails, a different node has the instance, or the instance changed. Read the instance again and examine it again.
+3. Load the history: read the chunks in `history.chunks` with one batch read. Build `pastEvents`.
+4. Load the inbox: query the `message` documents for `instanceId` where `visibleAt <= now` and `id ∉ inbox.consumedIds`, sorted by `seq`. Apply the filter rules from [§5.1](#51-orchestratorrequest-backend--worker) (old execution, terminal instance). Limit the batch size.
+5. Build `newEvents = [OrchestratorStarted(now), ...messages]`. Keep the message IDs in the lease context (in memory, with the token as the key).
+6. Resolve payload references to inline values. Exception: the worker sent `LARGE_PAYLOADS`, and the worker can resolve the reference ([§22.4](#224-two-layers-of-externalization)).
+7. Send `WorkItem { orchestratorRequest, completionToken = lease.token }` to a worker stream that has a free orchestration slot and agrees with the filters. If the history is large and the worker supports streaming, set `requiresHistoryStreaming`. Keep the snapshot (the chunk list) with the token as the key.
 
-This is where single-document atomicity matters most.
+If no worker stream is applicable (because of filters or full slots), do not get the lease. Leave the instance ready.
+
+### 18.4 Complete an orchestration episode
+
+Single-document atomicity is most important in this procedure.
 
 ```mermaid
 sequenceDiagram
@@ -809,212 +834,219 @@ sequenceDiagram
         R->>DB: CAS(instance): remove relayed outbox entries
         R->>DB: delete consumed message docs
     else CAS fails (lease lost / instance changed)
-        N-->>W: NOT_FOUND (stale delivery) — work will be re-delivered
-        Note over DB,FS: chunk + files are orphans → swept later
+        N-->>W: NOT_FOUND (stale delivery): backend delivers the work again
+        Note over DB,FS: chunk + files are orphans → sweeper removes them
     end
 ```
 
-Step by step:
+Procedure:
 
-1. **Validate the token.** Parse it ([§20](#20-leases-and-completion-tokens)). Load the instance and check that `lease.token == token`. If not, the lease expired and someone else owns the instance: return `NOT_FOUND`. If the token matches a completion that **already committed** (the worker is retrying after a lost response), return `OK` without doing anything. Detect that by comparing `episode` and the last committed token, which you keep on the instance as `lastCommittedToken`.
-2. **Apply the actions** ([§5.3](#53-actions-and-their-effects)) in memory. This yields the new history events, new instance fields, and outbox entries. Give each outbox entry a **deterministic ID**: `o|{instanceId}|{executionId}|e{episode}|{index}`.
-3. **Externalize** large values (event payloads, output, custom status) to the file system. The files aren't referenced yet, so a crash here leaves only orphans.
-4. **`CREATE` the history chunk** for this episode, with a random attempt suffix so concurrent or failed attempts can't collide. It's invisible until referenced.
-5. **Commit** with a single `CAS(instance, v)` that:
-   - appends the chunk ID to `history.chunks` and updates `eventCount`,
-   - sets status, output, failure, customStatus, `lastUpdatedAt`, `completedAt`, `traceContext`,
-   - adds the processed message IDs to `inbox.consumedIds` (honoring `numEventsProcessed`),
-   - appends the outbox entries,
-   - clears the lease and sets `lastCommittedToken = token`.
-6. **If the instance document is getting large** (big outbox, many chunk IDs), compact it. Fold old chunk IDs into a "chunk index" document written before the commit and referenced from the instance. Trim `consumedIds` to the dedupe window ([§21](#21-idempotency-and-deduplication)).
-7. **Respond `OK`.** Everything after this point is driven by the change stream and is idempotent.
+1. **Validate the token.** Parse the token ([§20](#20-leases-and-completion-tokens)). Load the instance. Make sure that `lease.token == token`.
+   - If they are not equal, the lease expired and a different node owns the instance. Return `NOT_FOUND`.
+   - The token can also agree with a completion that **is already committed**. This occurs when the worker tries again after a lost response. In this case, return `OK` and do nothing. To find this case, compare `episode` and the last committed token. Keep this token on the instance as `lastCommittedToken`.
+2. **Apply the actions** ([§5.3](#53-actions-and-their-effects)) in memory. The result is the new history events, the new instance fields, and the outbox entries. Give each outbox entry a **deterministic ID**: `o|{instanceId}|{executionId}|e{episode}|{index}`.
+3. **Externalize** large values (event payloads, output, custom status) to the file system. No document refers to these files yet. Thus, a crash at this step leaves only orphans.
+4. **`CREATE` the history chunk** for this episode. Add a random attempt suffix to its ID, so that concurrent or failed attempts cannot have the same ID. The chunk is not visible until the instance refers to it.
+5. **Commit** with one `CAS(instance, v)`. This CAS does these changes:
+   - It adds the chunk ID to `history.chunks` and updates `eventCount`.
+   - It sets the status, output, failure, customStatus, `lastUpdatedAt`, `completedAt`, and `traceContext`.
+   - It adds the processed message IDs to `inbox.consumedIds`. It uses `numEventsProcessed` to find the processed messages.
+   - It adds the outbox entries.
+   - It removes the lease and sets `lastCommittedToken = token`.
+6. **If the instance document becomes large** (a large outbox, or many chunk IDs), compact it. Move the old chunk IDs into a "chunk index" document. Write this document before the commit, and refer to it from the instance. Decrease `consumedIds` to the dedupe window ([§21](#21-idempotency-and-deduplication)).
+7. **Return `OK`.** After this step, the change stream controls all work, and all work is idempotent.
 
-**Continue-as-new** fits the same pattern. Within one CAS, reset `executionId`, replace `history.chunks` with the new execution's first chunk (written in step 4), and put **only** the new execution's messages in the outbox. The relay runs the next episode as usual, so you don't need to loop in-process.
+**Continue-as-new** uses the same pattern. In one CAS, set a new `executionId`, replace `history.chunks` with the first chunk of the new execution (from step 4), and put **only** the messages of the new execution in the outbox. The relay starts the next episode as usual. Thus, a loop in the process is not necessary.
 
-**Rewind** is also a single CAS: write one chunk containing `newHistory`, set `history.chunks = [thatChunk]` and `status = RUNNING`, and add a self-addressed `ExecutionRewound` to the outbox to restart execution, plus rewind messages for failed children.
+**Rewind** is also one CAS. Write one chunk that contains `newHistory`. Set `history.chunks = [thatChunk]` and `status = RUNNING`. To restart the execution, add an `ExecutionRewound` for the instance to the outbox. Also add rewind messages for the failed children.
 
 ### 18.5 The outbox relay
 
-On each instance-document change that has a non-empty `outbox`:
+For each change to an instance document with an `outbox` that is not empty, the relay does these steps:
 
-1. For each entry, `CREATE` the target document with an ID derived from the outbox entry ID:
+1. For each entry, `CREATE` the target document. Derive its ID from the ID of the outbox entry:
    - `activity` → activity document `a|{instanceId}|{executionId}|{taskId}`
-   - `timer` → message document addressed to self, with `visibleAt = fireAt`
-   - `message` (sub-orchestration start, `EventRaised`, completion to parent, entity message, terminate) → message document addressed to the target, with ID `m|{target}|from:{outboxId}`
+   - `timer` → message document for the instance itself, with `visibleAt = fireAt`
+   - `message` (sub-orchestration start, `EventRaised`, completion to the parent, entity message, terminate) → message document for the target, with the ID `m|{target}|from:{outboxId}`
 
-   A `CREATE` that fails with "already exists" counts as success. That's what makes the relay idempotent.
-2. `CAS(instance, v)` to remove the relayed entries. If the CAS fails, re-read the document and remove whatever is still there. Entries are only ever appended by commits and removed by the relay, so this converges.
-3. Delete the message documents listed in `consumedIds` that are still present. This is safe because the consumption is recorded in the instance.
+   If a `CREATE` fails because the document already exists, the step is a success. This rule makes the relay idempotent.
+2. `CAS(instance, v)` to remove the relayed entries. If the CAS fails, read the document again and remove the entries that are still there. Only commits add entries, and only the relay removes entries. Thus, after some attempts, the result is always correct.
+3. Delete the message documents in `consumedIds` that still exist. This is safe, because the instance has a record of the consumption.
 
-The relay may run on any node. Running it more than once is harmless. Ordering across targets isn't guaranteed, and the protocol doesn't require it, but per-target order is kept by the `seq` field.
+The relay can run on any node. If the relay runs more than one time, there is no problem. The sequence across targets is not guaranteed, and the protocol does not require it. The `seq` field keeps the sequence for each target.
 
 ### 18.6 Activities
 
-1. **Dispatch.** The activity dispatcher receives the change event for the new `activity` document, or finds it in a catch-up scan of `visibleAt <= now AND (lease == null OR lease.expiresAt < now)`. It takes the lease with `CAS` and sends an `activityRequest` with `completionToken = lease.token`.
-2. **Complete.** Validate the token against the activity document. Externalize a large result. `CREATE` the response message `m|{instanceId}|act:{executionId}:{taskId}` (deterministic, so duplicates collapse). Then delete the activity document. If the process crashes between those two steps, the activity is retried and its second completion tries to create the same message ID, which is a no-op.
-3. **Abandon or lease expiry.** `CAS` to clear the lease and push `visibleAt` forward by a backoff.
+1. **Dispatch.** The activity dispatcher receives the change event for the new `activity` document. Or, it finds the document in a catch-up scan of `visibleAt <= now AND (lease == null OR lease.expiresAt < now)`. It gets the lease with `CAS` and sends an `activityRequest` with `completionToken = lease.token`.
+2. **Complete.** Validate the token against the activity document. If the result is large, externalize it. `CREATE` the response message `m|{instanceId}|act:{executionId}:{taskId}`. This ID is deterministic, thus duplicates become one document. Then delete the activity document. The process can crash between these two steps. In this case, the activity runs again, and its second completion tries to create the same message ID. This has no effect.
+3. **Abandon or lease expiry.** Use `CAS` to remove the lease and to move `visibleAt` forward by a backoff.
 
-Activities may run longer than the lease. Either use a generous lease for activities (minutes to hours), or renew it while the work item is outstanding on a live stream. Only expire a lease when the stream that holds it is gone.
+An activity can run for more time than the lease. Use one of these two solutions:
+
+- Use a long lease for activities (minutes to hours).
+- Renew the lease while the work item is outstanding on a live stream. Expire a lease only when the stream that holds it is closed.
 
 ### 18.7 Entities
 
-The flow is the same as orchestrations, using the entity document:
+The flow is the same as for orchestrations, but it uses the entity document:
 
-- Dispatch takes the lease and builds `EntityRequest` from the queued operation messages. If the entity is locked, include only messages from the lock holder.
-- Completion uses one `CAS` to write the new state, update `consumedIds` (for the processed prefix), and add outbox entries: responses to callers, `sendSignal`, `startNewOrchestration`, and `EntityLockGranted`.
-- Lock requests are messages too. The entity's own commit grants or queues them, so lock state changes atomically with the entity.
+- Dispatch gets the lease and builds `EntityRequest` from the queued operation messages. If the entity is locked, use only the messages from the lock holder.
+- Completion uses one `CAS`. This CAS writes the new state and updates `consumedIds` for the processed operations. It also adds outbox entries: responses to callers, `sendSignal`, `startNewOrchestration`, and `EntityLockGranted`.
+- Lock requests are also messages. The commit of the entity grants them or puts them in the lock queue. Thus, the lock state changes atomically with the entity.
 
-## 19. Using the change stream
+## 19. How to use the change stream
 
-The change stream replaces polling everywhere:
+The change stream replaces polling in all components:
 
-| Consumer | Watches | Reaction |
+| Consumer | Monitored changes | Reaction |
 | --- | --- | --- |
-| Outbox relay | `instance` / `entity` updates where `outbox` is non-empty | [§18.5](#185-the-outbox-relay) |
-| Orchestration and entity dispatchers | `message` inserts; `instance` / `entity` updates that clear a lease while messages remain | Mark the instance as ready in an in-memory ready set (per owned partition). Dispatch when a worker slot is free. |
-| Activity dispatcher | `activity` inserts and lease releases | Add to the in-memory ready queue |
-| Timer promoter | `message` inserts with `visibleAt > now` | Keep an in-memory min-heap of due times per owned partition. When one comes due, mark the target ready. Rebuild the heap on startup with a query. |
-| Waiter hub | `instance` updates that change `status` | Complete pending `WaitForInstanceStart` / `WaitForInstanceCompletion` calls on this node. To avoid missing events, register the waiter **before** reading the current status, as the test host does. |
-| Sweeper | Deletes of instances | Schedule file and orphan cleanup |
+| Outbox relay | `instance` and `entity` updates with an `outbox` that is not empty | [§18.5](#185-the-outbox-relay) |
+| Orchestration and entity dispatchers | `message` inserts. `instance` and `entity` updates that remove a lease while messages stay in the inbox. | Add the instance to an in-memory ready set (for each owned partition). Dispatch the instance when a worker slot is free. |
+| Activity dispatcher | `activity` inserts and lease releases | Add the activity to the in-memory ready queue. |
+| Timer promoter | `message` inserts with `visibleAt > now` | Keep an in-memory min-heap of due times for each owned partition. When a time comes, mark the target as ready. At startup, build the heap again with a query. |
+| Waiter hub | `instance` updates that change `status` | Complete the pending `WaitForInstanceStart` and `WaitForInstanceCompletion` calls on this node. To prevent missed events, register the waiter **before** you read the current status. The test host also does this. |
+| Sweeper | Instance deletes | Schedule the cleanup of files and orphans. |
 
 **Rules for robustness**
 
-- **Treat change events as hints.** Re-read the document before acting. Events can be duplicated, arrive late, or be compacted.
-- **Persist cursors** (in the `cursor` document) *after* handling an event, so handling is at least once.
-- **Run a low-frequency catch-up scan** (for example every 30–60 seconds) per partition, using indexed queries: ready instances, due timers, expired leases. This covers missed events, cursor resets, and change-stream retention gaps.
+- **Use change events only as hints.** Read the document again before you do an action. Events can have duplicates and can come late. The database can also compact events.
+- **Persist the cursors** (in the `cursor` document) *after* you process an event. Then the processing is at least once.
+- **Run a catch-up scan at a low frequency** for each partition, for example each 30–60 seconds. Use indexed queries to find ready instances, due timers, and expired leases. This scan finds the work from missed events, cursor resets, and gaps in the change-stream retention.
 
 ## 20. Leases and completion tokens
 
-The completion token must let the backend find, in O(1), the document and lease a completion belongs to, and reject stale ones:
+The backend must use the completion token to find, in O(1), the document and the lease of a completion. It must also reject old tokens:
 
 ```text
 token = base64url( kind | hub | docId | leaseNonce | episode/attempt )   // optionally HMAC-signed
 ```
 
-- `kind` is orchestration, activity, or entity. `docId` is the instance, activity, or entity document. `leaseNonce` is a random value stored in `lease.token` on the document.
-- A completion is accepted only if the document's current `lease.token` equals the token, or if `lastCommittedToken` equals it (an idempotent retry).
-- Sign the token, or at least make it unguessable, so one worker can't complete another's work by forging tokens.
-- **Lease duration.** Orchestrations should normally finish quickly; start at about 1–5 minutes. Entities are similar. Activities are open-ended (see [§18.6](#186-activities)).
-- **Renewal.** While the stream that received a work item is still connected, the dispatcher can renew the lease with `CAS` before it expires. Once the stream disconnects, stop renewing. The lease then expires and the work is re-delivered. This matches what the worker expects: work on a dead stream may still be completed through another connection until it is re-leased.
+- `kind` is orchestration, activity, or entity. `docId` identifies the instance, activity, or entity document. `leaseNonce` is a random value that the document stores in `lease.token`.
+- Accept a completion only in these two conditions: the current `lease.token` of the document is equal to the token, or `lastCommittedToken` is equal to the token (an idempotent retry).
+- Sign the token, or make it impossible to guess. Then a worker cannot complete the work of a different worker with a false token.
+- **Lease duration.** Orchestrations usually complete quickly. Start with a duration of approximately 1–5 minutes. Use a similar duration for entities. Activities can run for an unknown time (refer to [§18.6](#186-activities)).
+- **Renewal.** While the stream that received a work item stays connected, the dispatcher can renew the lease with `CAS` before the lease expires. When the stream disconnects, stop the renewal. The lease then expires, and the backend delivers the work again. This agrees with the behavior of the worker: until the backend leases the work again, the worker can complete work from a closed stream through a different connection.
 
 ## 21. Idempotency and deduplication
 
-Duplicates can come from three places, each handled differently:
+Duplicates come from three sources. Each source has a different defense:
 
 | Source | Example | Defense |
 | --- | --- | --- |
-| Completion retries | The worker retries `CompleteOrchestratorTask` after a timeout, but the first attempt already committed | `lastCommittedToken` check → return `OK` |
-| Relay re-runs | The relay crashes after creating messages but before trimming the outbox | Deterministic target IDs + `CREATE`, so re-creation is a no-op |
-| Re-creation after consumption | The relay re-runs **after** the consumer already processed and deleted the message, so the `CREATE` succeeds again | (a) the consumer's `inbox.consumedIds` window rejects the ID; (b) **semantic dedupe against history** |
+| Completion retries | The worker tries `CompleteOrchestratorTask` again after a timeout, but the first attempt already committed. | The `lastCommittedToken` check returns `OK`. |
+| Relay re-runs | The relay crashes after it creates messages, but before it removes the entries from the outbox. | Deterministic target IDs and `CREATE`. A second create has no effect. |
+| Re-creation after consumption | The relay runs again **after** the consumer processed and deleted the message. Thus, the `CREATE` is successful again. | (a) The `inbox.consumedIds` window of the consumer rejects the ID. (b) **Semantic dedupe against the history.** |
 
-**Semantic dedupe** is the backstop and needs no time window. Before adding a message to `newEvents`, drop it if history already makes it redundant:
+**Semantic dedupe** is the last defense, and it has no time window. Before you add a message to `newEvents`, examine the history. If the history makes the message unnecessary, discard the message. These are the applicable messages:
 
-- `TaskCompleted` / `TaskFailed` with a `taskScheduledId` that already has a completion in history, or that has no matching `TaskScheduled`.
-- `TimerFired` whose `timerId` already fired.
-- `SubOrchestrationInstanceCompleted` / `Failed` already recorded for that `taskScheduledId`.
-- `ExecutionStarted` for an `executionId` that is already started.
-- `EntityOperationCompleted` / `Failed` / `EntityLockGranted` for a `requestId` / `criticalSectionId` already seen.
+- `TaskCompleted` or `TaskFailed` with a `taskScheduledId` that already has a completion in the history, or that has no related `TaskScheduled`.
+- `TimerFired` with a `timerId` that already fired.
+- `SubOrchestrationInstanceCompleted` or `Failed` that the history already has for that `taskScheduledId`.
+- `ExecutionStarted` for an `executionId` that already started.
+- `EntityOperationCompleted`, `Failed`, or `EntityLockGranted` for a `requestId` or `criticalSectionId` that the history already has.
 
-Only `EventRaised` (and client-initiated terminate, suspend, and resume) can't be deduped semantically. For those, the `consumedIds` window is authoritative. Size the window so it outlives the longest possible relay retry; something like the last *N* IDs or the last *T* hours is enough. Client-originated events are inserted directly, not through a relay, so they never get re-created.
+Semantic dedupe is not possible for `EventRaised`, or for terminate, suspend, and resume from a client. For these messages, the `consumedIds` window is the authority. Make the window larger than the longest possible relay retry. For example, keep the last *N* IDs, or the IDs of the last *T* hours. Clients insert their events directly, not through a relay. Thus, the relay does not create these events again.
 
-Keep an index of the events in history, such as `completedTaskIds` and `firedTimerIds`, in the instance document, so these checks don't need to read the history chunks.
+Keep an index of the history events in the instance document, for example `completedTaskIds` and `firedTimerIds`. Then these checks do not have to read the history chunks.
 
 ## 22. Large payloads on the file system
 
-### 22.1 Why
+### 22.1 Reason
 
-Documents have a hard size limit, and history grows without bound. Inputs, outputs, activity results, event data, custom status, and entity state can each be megabytes. Keeping only small values inline keeps every document, and every CAS, small and fast.
+Documents have a hard size limit, and the history can become very large. Inputs, outputs, activity results, event data, custom status, and entity state can each be some megabytes. If only small values are inline, all documents and all CAS operations stay small and fast.
 
 ### 22.2 Format and layout
 
-- **Threshold:** inline anything up to *T* bytes (for example 16–64 KiB). Store anything larger as a file. Track a per-document budget too: if a commit would push the instance document over its budget, externalize the largest fields first.
-- **Reference format** (stored in place of the value):
+- **Threshold:** Keep values of a maximum of *T* bytes inline (for example 16–64 KiB). Store larger values as files. Also use a size budget for each document. If a commit makes the instance document larger than its budget, externalize the largest fields first.
+- **Reference format** (the document stores it in place of the value):
 
   ```jsonc
   { "ref": "fs:v1:orders/order-123/6f1c/01JB2Z...zst", "len": 3145728, "sha256": "...", "enc": "zstd" }
   ```
 
-- **Directory layout:** `{root}/{hub}/{instanceId-hash-prefix}/{instanceId}/{executionId}/{ulid}.{enc}`. A per-instance directory makes purge a single recursive delete. The hash prefix keeps directories from getting too big.
-- **Immutability:** a payload file is written once and never changed. New data means a new file with a new ULID.
+- **Directory layout:** `{root}/{hub}/{instanceId-hash-prefix}/{instanceId}/{executionId}/{ulid}.{enc}`. Each instance has its own directory. Thus, a purge is one recursive delete. The hash prefix prevents too many entries in one directory.
+- **Immutability:** The backend writes a payload file one time and does not change it. For new data, it writes a new file with a new ULID.
 
 ### 22.3 Write and read protocol
 
-1. **Write the file before the document that refers to it.** Write to `*.tmp`, `fsync`, rename atomically to the final name, then `fsync` the directory. Only after that does the document CAS reference it. A crash leaves at most an unreferenced file, never a dangling reference.
-2. **Read:** resolve references when building work items and client responses. Check `len` and optionally `sha256`. Cache recently used payloads in memory, because history replay re-reads the same inputs on every episode.
-3. **Never modify a referenced file.** Retries write new files. The old ones become orphans.
-4. **Collect garbage** ([§23](#23-queries-purge-and-retention)) by reachability. A file is live if a live document references it. Files older than a grace period (for example 24 hours) that nothing references get deleted. To make the scan cheap, keep a per-instance manifest, or rely on the per-instance directory.
+1. **Write the file before the document that refers to it.** Write to `*.tmp`, do an `fsync`, and rename the file atomically to the final name. Then do an `fsync` on the directory. Only after these steps can the document CAS refer to the file. A crash can leave an unreferenced file. A crash cannot cause a reference to a missing file.
+2. **Read:** Resolve references when you build work items and client responses. Do a check of `len`, and optionally of `sha256`. Keep recently used payloads in an in-memory cache, because history replay reads the same inputs again in each episode.
+3. **Do not change a referenced file.** Retries write new files. The old files become orphans.
+4. **Garbage collection** ([§23](#23-queries-purge-and-retention)) uses reachability. A file is live if a live document refers to it. Delete the files that no document refers to and that are older than a grace period (for example 24 hours). To make this scan fast, keep a manifest for each instance, or use the per-instance directory.
 
 ### 22.4 Two layers of externalization
 
 Keep these two layers separate:
 
-| Layer | Who externalizes | What the backend sees | Notes |
+| Layer | Component that externalizes | What the backend receives | Notes |
 | --- | --- | --- | --- |
-| **SDK-level** ([src/Extensions/AzureBlobPayloads](../src/Extensions/AzureBlobPayloads)) | A gRPC interceptor in the client and worker uploads values above `ThresholdBytes` (default 256 KiB, max 1 MiB) to Azure Blob Storage | Opaque strings like `blob:v2:https://...` | Store them as ordinary strings. Workers that announce `WORKER_CAPABILITY_LARGE_PAYLOADS` resolve them themselves. The backend must not interpret them. |
-| **Backend-level** (this design, `fs:v1:`) | The backend, when storing | `fs:v1:` references in its own documents | **Resolve them before sending to a worker or client.** SDKs don't understand `fs:` tokens. |
+| **SDK-level** ([src/Extensions/AzureBlobPayloads](../src/Extensions/AzureBlobPayloads)) | A gRPC interceptor in the client and in the worker. It uploads values that are larger than `ThresholdBytes` (default 256 KiB, maximum 1 MiB) to Azure Blob Storage. | Opaque strings, for example `blob:v2:https://...` | Store them as usual strings. Workers that send `WORKER_CAPABILITY_LARGE_PAYLOADS` resolve them. The backend must not interpret them. |
+| **Backend-level** (this design, `fs:v1:`) | The backend, when it stores the values | `fs:v1:` references in its own documents | **Resolve them before you send data to a worker or to a client.** SDKs cannot read `fs:` tokens. |
 
-You can optionally move the file system into the SDK layer too. `PayloadStore` is a public abstract class ([PayloadStore.cs](../src/Extensions/AzureBlobPayloads/PayloadStore/PayloadStore.cs)) with `UploadAsync`, `DownloadAsync`, `DeleteAsync`, and `IsKnownPayloadToken`. The DI helpers register it with `TryAddSingleton`, so a custom store registered first wins. A file-system `PayloadStore` that the workers share would let the backend pass `fs:` tokens straight through to workers that announce `LARGE_PAYLOADS`, which avoids moving large values through the backend. Check how the extension validates `LargePayloadStorageOptions` before relying on this, because it currently assumes Blob Storage settings. Start with backend-level resolution, and treat pass-through as an optimization.
+You can also move the file system into the SDK layer. `PayloadStore` is a public abstract class ([PayloadStore.cs](../src/Extensions/AzureBlobPayloads/PayloadStore/PayloadStore.cs)) with `UploadAsync`, `DownloadAsync`, `DeleteAsync`, and `IsKnownPayloadToken`. The DI helpers register it with `TryAddSingleton`. Thus, if you register a custom store first, the SDK uses your store.
+
+If the workers share a file-system `PayloadStore`, the backend can send `fs:` tokens directly to workers that send `LARGE_PAYLOADS`. Then large values do not go through the backend. Before you use this solution, examine how the extension validates `LargePayloadStorageOptions`. At this time, the validation expects Blob Storage settings. Start with backend-level resolution. Use the direct pass-through only as an optimization.
 
 ## 23. Queries, purge, and retention
 
 ### 23.1 Queries
 
 - **Indexes:** `(hub, kind, status, createdAt)`, `(hub, kind, completedAt)`, `(hub, kind, instanceId)` for prefix queries, and `(hub, kind, lastModifiedAt)` for entities.
-- **Continuation tokens:** encode the sort key of the last item returned (for example `createdAt|instanceId`) and continue with a range query. Never use offsets. They break when instances are inserted or purged during paging.
-- `fetchInputsAndOutputs = false` means don't resolve payload references. Project those fields out.
+- **Continuation tokens:** Encode the sort key of the last returned item (for example `createdAt|instanceId`). Continue with a range query. Do not use offsets. Offsets give incorrect results when the backend inserts or purges instances between two pages.
+- `fetchInputsAndOutputs = false` means: do not resolve payload references, and do not return those fields.
 
 ### 23.2 Purge
 
-For each target instance (a single ID, a filter page, or a batch of up to 500):
+For each target instance (a single ID, a filter page, or a batch of a maximum of 500 IDs), do these steps:
 
-1. Check that it is terminal. If not, skip it (or return `FAILED_PRECONDITION` for a single-ID purge).
-2. If `recursive`, add the children to the work list. Find them from the `SubOrchestrationInstanceCreated` events in the history index.
-3. Delete in this order: history chunks, then the remaining message and activity documents, then **the instance document last**. Keep the instance as the anchor until everything else is gone, so a crash mid-purge can be resumed.
-4. Write a `payload-tombstone` (or rely on the per-instance directory) and let the sweeper delete the files **after** the instance document is gone.
-5. For filter purges, honor `timeout`: stop and return `isComplete = false` if time runs out.
+1. Make sure that the instance is terminal. If it is not terminal, skip it. For a single-ID purge, return `FAILED_PRECONDITION`.
+2. If `recursive` is set, add the children to the work list. Use the `SubOrchestrationInstanceCreated` events in the history index to find them.
+3. Delete in this sequence: the history chunks, then the remaining message and activity documents, then **the instance document**. The instance document is the anchor. Keep it until the backend deletes all other documents. Then, after a crash during a purge, you can continue the purge.
+4. Write a `payload-tombstone`, or use the per-instance directory. The sweeper deletes the files **after** the backend deletes the instance document.
+5. For filter purges, obey `timeout`. If the time ends, stop and return `isComplete = false`.
 
 ### 23.3 Retention
 
-An optional background job purges terminal instances older than a configured age, using the same procedure.
+An optional background job purges the terminal instances that are older than a configured age. It uses the same procedure.
 
-## 24. Scaling out
+## 24. Scale-out
 
-- **Stateless nodes behind a load balancer.** Workers and clients can connect to any node. Client RPCs need no affinity.
-- **Partitioned ownership.** Hash `instanceId` into *P* partitions (for example 32–256). Each backend node claims partitions using `ownership` documents with leases (CAS plus expiry). A node consumes the change stream and runs dispatch, timers, and catch-up scans **only for its own partitions**. This bounds memory and avoids two nodes racing to lease the same instance. Leases still guarantee correctness if two nodes overlap.
-- **Work routing.** A node can only send a work item to a worker stream that is connected **to that node**. If a node owns ready work but has no suitable stream, it can either:
-  - give up the partition to a node that has streams (rebalance by connected-worker capacity), or
-  - forward the work item to a peer that has a free slot (node-to-node RPC). The lease and token stay valid because they live in the database.
+- **Stateless nodes behind a load balancer.** Workers and clients can connect to any node. Client RPCs do not have to go to a specific node.
+- **Partition ownership.** Use a hash of `instanceId` to put the instances into *P* partitions (for example 32–256). Each backend node claims partitions with `ownership` documents that have leases (CAS and expiry). A node reads the change stream and runs dispatch, timers, and catch-up scans **only for its own partitions**. This limits the memory. It also prevents a race between two nodes for the lease of the same instance. If two nodes own the same partition at the same time, the leases still keep the data correct.
+- **Work routing.** A node can send a work item only to a worker stream that is connected **to that node**. A node can own ready work but have no applicable stream. In this case, the node can do one of these steps:
+  - Give the partition to a node that has streams (rebalance by connected worker capacity).
+  - Send the work item to a peer node that has a free slot (node-to-node RPC). The lease and the token stay valid, because they are in the database.
 
-  The simplest workable start is one dispatcher node per partition and a rebalancer that avoids nodes with no workers.
-- **Backpressure.** Count outstanding work items per stream and kind, and never exceed the worker's `maxConcurrent*` limits. When every slot is full, leave items ready. Don't lease them.
-- **Hot instances.** A single busy orchestration is serial by design. The main risk is a large fan-in contending on `CAS(instance)`. Because the inbox is separate message documents, senders never contend. Only the single dispatcher writes the instance document, so CAS conflicts there are rare (they're mostly the relay trimming the outbox; retry those).
+  The simplest start is one dispatcher node for each partition, and a rebalancer that does not select nodes without workers.
+- **Backpressure.** Count the outstanding work items for each stream and each kind. Do not go above the `maxConcurrent*` limits of the worker. When all slots are full, leave the items ready. Do not lease them.
+- **Hot instances.** A single busy orchestration is serial by design. The main risk is a large fan-in that causes contention on `CAS(instance)`. The inbox is a set of separate message documents. Thus, senders do not cause contention. Only the dispatcher writes the instance document, so CAS conflicts on it are rare. Most of these conflicts come from the relay when it removes outbox entries. For these conflicts, try the CAS again.
 
 ## 25. Failure scenarios
 
-| Failure | Outcome |
+| Failure | Result |
 | --- | --- |
-| Worker crashes mid-episode | Its stream drops. The lease isn't renewed and expires. The instance gets re-leased with a new token, and the same inbox messages are re-delivered. A late completion with the old token gets `NOT_FOUND`. |
-| Backend node crashes after the history chunk write, before the instance CAS | The chunk is never referenced, so it's an orphan. The lease expires and the episode is re-delivered. |
-| Backend crashes after the instance CAS, before replying to the worker | The worker retries and hits the `lastCommittedToken` check, which returns `OK`. The outbox is relayed later from the change stream or the catch-up scan. |
-| Relay crashes mid-relay | It re-runs. `CREATE` with deterministic IDs collapses the duplicates, and the history-based dedupe covers re-creation after consumption. |
-| Change-stream gap or cursor loss | The catch-up scans find ready instances, due timers, expired leases, and non-empty outboxes. |
-| File system unavailable | Writes of large values fail before any document commit. Return `UNAVAILABLE`, and the worker retries the completion. Reads fail work-item construction, so dispatch backs off. |
-| Two nodes think they own a partition | Both try to lease. The CAS makes sure only one succeeds per instance. |
-| Clock skew between nodes | Use the database's server time for `visibleAt` and lease expiry comparisons where possible. Otherwise allow a tolerance window, and never use a node's local clock for history timestamps on another node's work. |
+| A worker crashes during an episode | Its stream stops. The node does not renew the lease, and the lease expires. A node leases the instance again with a new token and delivers the same inbox messages again. A late completion with the old token gets `NOT_FOUND`. |
+| A backend node crashes after the history chunk write, but before the instance CAS | No document refers to the chunk, so it is an orphan. The lease expires, and the backend delivers the episode again. |
+| The backend crashes after the instance CAS, but before it replies to the worker | The worker tries again. The `lastCommittedToken` check returns `OK`. The relay processes the outbox later, from the change stream or from the catch-up scan. |
+| The relay crashes during a relay operation | The relay runs again. `CREATE` with deterministic IDs prevents duplicates. The history-based dedupe prevents duplicates after consumption. |
+| A gap in the change stream, or a loss of the cursor | The catch-up scans find ready instances, due timers, expired leases, and outboxes that are not empty. |
+| The file system is not available | Writes of large values fail before the document commit. Return `UNAVAILABLE`, and the worker tries the completion again. Reads fail during the construction of work items, so the dispatcher waits before it tries again. |
+| Two nodes claim the same partition | Both nodes try to get the lease. The CAS makes sure that only one node is successful for each instance. |
+| Clock skew between nodes | If possible, use the server time of the database for `visibleAt` and for lease expiry comparisons. If this is not possible, use a tolerance window. Do not use the local clock of a node for history timestamps on the work of a different node. |
 
-## 26. Suggested delivery plan and testing
+## 26. Delivery plan and tests
 
-**Phase 1: core orchestration.** `Hello`, `GetWorkItems` (single node, many streams, health pings), `StartInstance`, `GetInstance`, `WaitFor*`, `RaiseEvent`, `Terminate`, `Suspend`/`Resume`, orchestration and activity work items, timers, sub-orchestrations, continue-as-new, `QueryInstances`, `PurgeInstances`, `StreamInstanceHistory`. Inline payloads only.
+**Phase 1: Core orchestration.** `Hello`, `GetWorkItems` (single node, many streams, health pings), `StartInstance`, `GetInstance`, `WaitFor*`, `RaiseEvent`, `Terminate`, `Suspend`/`Resume`, orchestration and activity work items, timers, sub-orchestrations, continue-as-new, `QueryInstances`, `PurgeInstances`, and `StreamInstanceHistory`. Inline payloads only.
 
-**Phase 2: robustness.** Lease expiry and renewal, abandon, dedupe, catch-up scans, file-system payloads and GC, `ListInstanceIds`, `RestartInstance`, recursive terminate and purge, `SkipGracefulOrchestrationTerminations`.
+**Phase 2: Robustness.** Lease expiry and renewal, abandon, dedupe, catch-up scans, file-system payloads and GC, `ListInstanceIds`, `RestartInstance`, recursive terminate and purge, and `SkipGracefulOrchestrationTerminations`.
 
-**Phase 3: entities (V2) and rewind.**
+**Phase 3: Entities (V2) and rewind.**
 
-**Phase 4: scale-out.** Partition ownership, rebalancing, cross-node forwarding.
+**Phase 4: Scale-out.** Partition ownership, rebalancing, and cross-node forwarding.
 
-**Testing**
+**Tests**
 
-- **Conformance harness.** [test/Grpc.IntegrationTests/GrpcSidecarFixture.cs](../test/Grpc.IntegrationTests/GrpcSidecarFixture.cs) hosts a sidecar in-process and runs the real .NET client and worker against it. Swap `TaskHubGrpcServer` + `InMemoryOrchestrationService` for your backend's gRPC service and run [OrchestrationPatterns.cs](../test/Grpc.IntegrationTests/OrchestrationPatterns.cs), [GrpcDurableTaskClientIntegrationTests.cs](../test/Grpc.IntegrationTests/GrpcDurableTaskClientIntegrationTests.cs), [LargePayloadTests.cs](../test/Grpc.IntegrationTests/LargePayloadTests.cs), and the rest unchanged. [test/InProcessTestHost.Tests](../test/InProcessTestHost.Tests) has more scenarios: continue-as-new, concurrent timers, external events, purge, and work-item completion races.
-- **Black-box reference.** When the behavior isn't clear from the proto, compare against the Durable Task Scheduler emulator. The repository's DTS-emulator tests ([DtsEmulatorFactAttribute.cs](../test/Grpc.IntegrationTests/DtsEmulatorFactAttribute.cs), [run-dts-emulator-tests.ps1](../test/Grpc.IntegrationTests/run-dts-emulator-tests.ps1)) show how to run it.
-- **Fault injection.** Kill the worker or a backend node between each step of [§18.4](#184-completing-an-orchestration-episode), drop change events, and duplicate relay runs. Then assert that every orchestration still completes exactly once with the correct output, and that there are no duplicate activity results in history.
-- **Other SDKs.** The protocol is shared by the Java, Python, JavaScript, and Go SDKs. Running at least one non-.NET sample catches .NET-specific assumptions.
+- **Conformance harness.** [test/Grpc.IntegrationTests/GrpcSidecarFixture.cs](../test/Grpc.IntegrationTests/GrpcSidecarFixture.cs) hosts a sidecar in the process and runs the real .NET client and worker against it. Replace `TaskHubGrpcServer` + `InMemoryOrchestrationService` with the gRPC service of your backend. Then run [OrchestrationPatterns.cs](../test/Grpc.IntegrationTests/OrchestrationPatterns.cs), [GrpcDurableTaskClientIntegrationTests.cs](../test/Grpc.IntegrationTests/GrpcDurableTaskClientIntegrationTests.cs), [LargePayloadTests.cs](../test/Grpc.IntegrationTests/LargePayloadTests.cs), and the other tests without changes. [test/InProcessTestHost.Tests](../test/InProcessTestHost.Tests) has more scenarios: continue-as-new, concurrent timers, external events, purge, and races between work-item completions.
+- **Black-box reference.** If the proto does not make the behavior clear, compare your backend with the Durable Task Scheduler emulator. The DTS emulator tests in the repository ([DtsEmulatorFactAttribute.cs](../test/Grpc.IntegrationTests/DtsEmulatorFactAttribute.cs), [run-dts-emulator-tests.ps1](../test/Grpc.IntegrationTests/run-dts-emulator-tests.ps1)) show how to run it.
+- **Fault injection.** Stop the worker or a backend node between each two steps of [§18.4](#184-complete-an-orchestration-episode). Discard change events, and run the relay two times. Then make sure that each orchestration completes exactly one time with the correct output. Also make sure that the history has no duplicate activity results.
+- **Other SDKs.** The Java, Python, JavaScript, and Go SDKs use the same protocol. Run at least one sample that is not .NET. This test finds assumptions that are specific to .NET.
